@@ -536,13 +536,18 @@ impl Source {
                 Self::Silent => pcm.fill(0),
             }
             let data = Bytes::from(codec.encode_vec(&pcm, 4000)?);
-            track
+            // The connection state decides when a network loss ends the session. Until then
+            // an unsent packet is an ordinary dropped packet.
+            let written = track
                 .write_sample(&Sample {
                     data,
                     duration: PERIOD,
                     ..Default::default()
                 })
-                .await?;
+                .await;
+            if written.is_err() {
+                continue;
+            }
             stats.outgoing_peak.fetch_max(peak(&pcm), Relaxed);
             let count = stats.sent.fetch_add(1, Relaxed) + 1;
             if count == 50 || count.is_multiple_of(250) {

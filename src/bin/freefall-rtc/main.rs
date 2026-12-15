@@ -149,8 +149,11 @@ async fn run(
     pc.on_peer_connection_state_change(Box::new(|state| {
         Box::pin(async move {
             log(format!("[RTC] {state}"));
-            if state == RTCPeerConnectionState::Failed {
-                send(json!({"kind":"dc_closed"}));
+            match state {
+                RTCPeerConnectionState::Connected => send(json!({"kind":"link","up":true})),
+                RTCPeerConnectionState::Disconnected => send(json!({"kind":"link","up":false})),
+                RTCPeerConnectionState::Failed => send(json!({"kind":"lost"})),
+                _ => {}
             }
         })
     }));
@@ -175,11 +178,13 @@ async fn run(
     let mut previous = Instant::now();
     let mut last_report = previous;
     let mut frames = 0u64;
+    let mut missed = false;
     sound.start(audio, dc.clone());
     while let Some(packet) = read_message(&mut reader)? {
         if packet.starts_with(&[0xff, 0xd8]) {
             // RTP can start as soon as DTLS is ready, independently of the SCTP handshake.
             if pc.connection_state() != RTCPeerConnectionState::Connected {
+                missed = true;
                 continue;
             }
             if dc.ready_state() == RTCDataChannelState::Connecting
@@ -191,19 +196,27 @@ async fn run(
                     pc.sctp().state()
                 ));
             }
+            if std::mem::take(&mut missed) {
+                // Later frames build on ones the other side never got.
+                encoder.force_intra_frame();
+            }
             let data = encode_frame(&mut encoder, &packet)?;
             let now = Instant::now();
             let duration =
                 (now - previous).clamp(Duration::from_millis(1), Duration::from_millis(250));
             previous = now;
             if !data.is_empty() {
-                video
+                let written = video
                     .write_sample(&Sample {
                         data,
                         duration,
                         ..Default::default()
                     })
-                    .await?;
+                    .await;
+                if written.is_err() {
+                    missed = true;
+                    continue;
+                }
                 frames += 1;
                 if frames == 1 || frames.is_multiple_of(50) {
                     log(format!("[RTC] Sent {frames} H.264 frames"));
@@ -261,7 +274,15 @@ async fn main() -> Result<()> {
     let config = read_message(&mut io::stdin().lock())?.context("missing config")?;
     let options: audio::Options = serde_json::from_slice(&config)?;
     let mut sound = audio::Audio::open(&options)?;
-    let (api, opus, h264) = rtc_api(SettingEngine::default())?;
+    let mut settings = SettingEngine::default();
+    // Short drops heal by themselves. Give up sooner than the default 25 seconds after
+    // that, since a new session is usable right away.
+    settings.set_ice_timeouts(
+        Some(Duration::from_secs(4)),
+        Some(Duration::from_secs(10)),
+        Some(Duration::from_secs(2)),
+    );
+    let (api, opus, h264) = rtc_api(settings)?;
     let pc = api.new_peer_connection(Default::default()).await?;
     sound.receive(&pc);
     let result = run(&pc, opus, h264, &mut sound).await;

@@ -1,5 +1,5 @@
 //! The WebRTC child sees audio settings, SDP, frames and events only.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -8,10 +8,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::Backend,
+    ink::Tone,
     options::{Mode, Options},
     process::Worker,
     protocol::{self, Trace},
-    session::{self, ConnectionState, ControlCommand, Packet, SessionEvent},
+    session::{self, ConnectionLost, ConnectionState, ControlCommand, Packet, SessionEvent},
 };
 
 async fn send(writer: &mut ChildStdin, bytes: &[u8]) -> Result<()> {
@@ -64,6 +65,9 @@ async fn handshake(
     ensure!(offer["kind"] == "offer", "Expected a WebRTC offer");
     let sdp = offer["sdp"].as_str().context("Missing offer SDP")?;
     let (status, answer) = protocol::signal(opts, backend.screen, trace, sdp).await?;
+    if status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT {
+        return Err(Refused(status).into());
+    }
     ensure!(status.is_success(), "Skydive offer failed (HTTP {status})");
     send(
         worker.stdin()?,
@@ -150,20 +154,109 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
     Ok(())
 }
 
+/// The service refused the offer, so trying again would not help.
+#[derive(Debug)]
+struct Refused(reqwest::StatusCode);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Skydive offer failed (HTTP {})", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// How long to keep replacing a session that lost its connection.
+const RECONNECT_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// Wait before the next attempt, or `None` to give up. Only a session that was live and
+/// lost its network is replaced. `outage` is the time since that happened.
+fn retry_delay(error: &anyhow::Error, attempt: u32, outage: Option<Duration>) -> Option<Duration> {
+    let retry = match outage {
+        None => error.is::<ConnectionLost>(),
+        Some(outage) => outage < RECONNECT_FOR && !error.is::<Refused>(),
+    };
+    retry.then(|| Duration::from_secs(1 << attempt.min(3)))
+}
+
 /// Run the native Rust WebRTC session under external UI control.
 /// Cancellation immediately stops signaling or in-flight actions, terminates
 /// `freefall-rtc`, releases any held input, and clears the overlay.
+///
+/// A session that loses its network is replaced by a new one on the same desktop grant.
 pub async fn run_controlled(
     opts: &Options,
     mut backend: Backend,
     trace: Trace,
-    control: mpsc::Receiver<ControlCommand>,
+    mut control: mpsc::Receiver<ControlCommand>,
     observer: mpsc::UnboundedSender<SessionEvent>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let _ = observer.send(SessionEvent::State(ConnectionState::Connecting));
     let limit = opts.limit();
     let deadline = limit.map(|d| tokio::time::Instant::now() + d);
+    let mut opts = opts.clone();
+    let mut lost_at: Option<Instant> = None;
+    let mut attempt = 0;
+    let result = loop {
+        let mut live = false;
+        let result = run_attempt(
+            &opts,
+            &mut backend,
+            &trace,
+            &mut control,
+            &observer,
+            &cancel,
+            deadline,
+            lost_at.is_some(),
+            &mut live,
+        )
+        .await;
+        if live {
+            lost_at = None;
+            attempt = 0;
+        }
+        let Err(e) = &result else { break result };
+        let Some(delay) = retry_delay(e, attempt, lost_at.map(|t| t.elapsed())) else {
+            break result;
+        };
+        println!("[SESSION] {e:#}. Reconnecting in {}s", delay.as_secs());
+        lost_at.get_or_insert_with(Instant::now);
+        attempt += 1;
+        // The first request was already handled. Sending it again could repeat actions.
+        opts.set_prompt(None);
+        let _ = observer.send(SessionEvent::State(ConnectionState::Connecting));
+        let _ = observer.send(SessionEvent::Status {
+            text: "Connection lost. Reconnecting…".into(),
+            tone: Tone::Warning,
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break Ok(()),
+            _ = tokio::time::sleep(delay) => {}
+        }
+    };
+    if let Err(e) = &result {
+        let _ = observer.send(SessionEvent::Log(format!("Session error: {e:#}")));
+    }
+    let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_attempt(
+    opts: &Options,
+    backend: &mut Backend,
+    trace: &Trace,
+    control: &mut mpsc::Receiver<ControlCommand>,
+    observer: &mpsc::UnboundedSender<SessionEvent>,
+    cancel: &CancellationToken,
+    deadline: Option<tokio::time::Instant>,
+    resumed: bool,
+    live: &mut bool,
+) -> Result<()> {
+    if !resumed {
+        let _ = observer.send(SessionEvent::State(ConnectionState::Connecting));
+    }
 
     if opts.mode != Mode::Sandbox {
         let capture_check = async {
@@ -183,16 +276,13 @@ pub async fn run_controlled(
             biased;
             _ = cancel.cancelled() => {
                 backend.reset().await;
-                let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
                 return Ok(());
             }
             frame = capture_check => frame,
         };
         if let Err(e) = checked {
             backend.reset().await;
-            let _ = observer.send(SessionEvent::Log(format!("Capture error: {e:#}")));
-            let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
-            return Err(e);
+            return Err(e.context("Capture error"));
         }
     }
 
@@ -200,14 +290,12 @@ pub async fn run_controlled(
         Ok(worker) => worker,
         Err(e) => {
             backend.reset().await;
-            let _ = observer.send(SessionEvent::Log(format!("Media worker error: {e:#}")));
-            let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
-            return Err(e);
+            return Err(e.context("Media worker error"));
         }
     };
 
-    let (session, events, peer) = session::pair(opts, &trace);
-    let session = session.with_observer(observer.clone());
+    let (session, events, peer) = session::pair(opts, trace);
+    let session = session.with_observer(observer.clone()).resumed(resumed);
     let ready = peer.ready;
     let mut writer = None;
     let mut cancelled = false;
@@ -221,11 +309,11 @@ pub async fn run_controlled(
 
     let result = {
         let exchange = async {
-            handshake(opts, &backend, &mut worker, &trace).await?;
+            handshake(opts, backend, &mut worker, trace).await?;
             let stdin = worker.writer.take().context("Media input closed")?;
             writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
             tokio::select! {
-                result = session.run_with_control(&mut backend, events, Some(control)) => result?,
+                result = session.run_with_control(backend, events, Some(control)) => result?,
                 result = read(&mut worker, peer.incoming) => result?,
             }
             Ok::<(), anyhow::Error>(())
@@ -239,7 +327,7 @@ pub async fn run_controlled(
             result = exchange => result,
             _ = limit_wait => {
                 if *ready.borrow() {
-                    if let Some(limit) = limit {
+                    if let Some(limit) = opts.limit() {
                         let msg = format!("Reached {}s session limit", limit.as_secs_f64());
                         println!("[TIMEOUT] {msg}");
                         let _ = observer.send(SessionEvent::Log(msg));
@@ -254,7 +342,7 @@ pub async fn run_controlled(
 
     trace.record("end", &json!({"transport":"rust"}));
     let close = async {
-        let drained = timeout(Duration::from_secs(3), drain(&mut worker, &trace)).await;
+        let drained = timeout(Duration::from_secs(3), drain(&mut worker, trace)).await;
         if drained.is_err() {
             let _ = worker.child.kill().await;
         }
@@ -265,14 +353,30 @@ pub async fn run_controlled(
     };
     let (closed, ()) = tokio::join!(close, backend.reset());
 
-    if let Err(e) = &result {
-        let _ = observer.send(SessionEvent::Log(format!("Session error: {e:#}")));
-    }
-    let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+    *live = *ready.borrow();
 
     result?;
     if !cancelled {
         closed?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_lost_connection_is_replaced() {
+        let lost = anyhow::Error::from(ConnectionLost);
+        let other = anyhow::anyhow!("Skydive closed the session (server_error)");
+        let refused = anyhow::Error::from(Refused(reqwest::StatusCode::UNAUTHORIZED));
+        let brief = Some(Duration::from_secs(20));
+        assert_eq!(retry_delay(&lost, 0, None), Some(Duration::from_secs(1)));
+        assert_eq!(retry_delay(&other, 0, None), None);
+        // While the network is still down, signaling fails in many ways.
+        assert_eq!(retry_delay(&other, 9, brief), Some(Duration::from_secs(8)));
+        assert_eq!(retry_delay(&refused, 1, brief), None);
+        assert_eq!(retry_delay(&lost, 9, Some(RECONNECT_FOR)), None);
+    }
 }

@@ -71,6 +71,7 @@ freefall.exe --mode windows --bar
 - **Test drawing** works offline before connecting.
 - **Start** (or typing a request and pressing Enter) starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
 - **Wake word** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
+- If the network drops, the bar recovers by itself. Short drops keep the same session. After longer ones it starts a new session, trying for up to 5 minutes. The new session does not know the earlier conversation, and your first request is not sent again. Sessions ended by you or by Skydive are not restarted.
 - Pressing `Esc` twice while the bar is focused immediately stops the session, releases any held input, and clears the overlay.
 - Uses a dark theme by default; pass `--bar-theme light` for light mode.
 

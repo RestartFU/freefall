@@ -76,6 +76,7 @@ pub struct Session<'a> {
     ready: watch::Sender<bool>,
     last_frame: watch::Sender<Option<Instant>>,
     observer: Option<mpsc::UnboundedSender<SessionEvent>>,
+    resumed: bool,
 }
 
 pub fn pair<'a>(opts: &'a Options, trace: &'a Trace) -> (Session<'a>, mpsc::Receiver<Value>, Peer) {
@@ -90,6 +91,7 @@ pub fn pair<'a>(opts: &'a Options, trace: &'a Trace) -> (Session<'a>, mpsc::Rece
         ready,
         last_frame: watch::channel(None).0,
         observer: None,
+        resumed: false,
     };
     (
         session,
@@ -119,6 +121,21 @@ pub fn log(trace: &Trace, message: &str) {
     trace.record("ui", &json!({"message":message}));
 }
 
+const LINK_DOWN: &str = "Connection lost. Trying to recover…";
+
+/// The network dropped for too long. A new session can replace this one, which is not the
+/// case when the service or the user ended it.
+#[derive(Debug)]
+pub struct ConnectionLost;
+
+impl std::fmt::Display for ConnectionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The connection to Skydive was lost")
+    }
+}
+
+impl std::error::Error for ConnectionLost {}
+
 /// Explains a safety check that did not allow the action, in case the session ends with it.
 fn refusal(event: &Value) -> Option<String> {
     let what = match event["outcome"].as_str()? {
@@ -134,6 +151,12 @@ fn refusal(event: &Value) -> Option<String> {
 impl Session<'_> {
     pub fn with_observer(mut self, observer: mpsc::UnboundedSender<SessionEvent>) -> Self {
         self.observer = Some(observer);
+        self
+    }
+
+    /// Marks a session that replaces one whose connection was lost.
+    pub fn resumed(mut self, resumed: bool) -> Self {
+        self.resumed = resumed;
         self
     }
 
@@ -209,6 +232,15 @@ impl Session<'_> {
                     self.notify(SessionEvent::Log(message.to_owned()));
                 }
                 "fatal" => bail!("{}", packet["message"].as_str().unwrap_or("Media error")),
+                "lost" => return Err(ConnectionLost.into()),
+                // Only a change matters. The first "up" comes before session.created.
+                "link" if *self.ready.borrow() => {
+                    let up = packet["up"] == true;
+                    self.notify(SessionEvent::Status {
+                        text: if up { "" } else { LINK_DOWN }.into(),
+                        tone: if up { Tone::Info } else { Tone::Warning },
+                    });
+                }
                 "dc_open" => self.trace.record("channel", &json!({"state":"open"})),
                 "dc_closed" => {
                     self.trace.record("channel", &json!({"state":"closed"}));
@@ -243,6 +275,12 @@ impl Session<'_> {
                             self.ready.send_replace(true);
                             self.notify(SessionEvent::State(ConnectionState::Connected));
                             self.notify(SessionEvent::Log("Connected to Skydive".into()));
+                            if self.resumed {
+                                self.notify(SessionEvent::Status {
+                                    text: "Reconnected. Skydive starts fresh, so repeat your last request.".into(),
+                                    tone: Tone::Info,
+                                });
+                            }
                         }
                         "session.closed" => {
                             let reason = event["reason"].as_str().unwrap_or_default();
@@ -466,7 +504,7 @@ impl Session<'_> {
 
     async fn control(
         &self,
-        mut commands: mpsc::Receiver<ControlCommand>,
+        commands: &mut mpsc::Receiver<ControlCommand>,
         renderer: Option<Renderer>,
         screen: Screen,
     ) -> Result<()> {
@@ -526,7 +564,7 @@ impl Session<'_> {
         self,
         backend: &mut Backend,
         input: mpsc::Receiver<Value>,
-        control: Option<mpsc::Receiver<ControlCommand>>,
+        control: Option<&mut mpsc::Receiver<ControlCommand>>,
     ) -> Result<()> {
         let (send, commands) = mpsc::channel(256);
         let capture = backend.capture.clone();
@@ -696,7 +734,7 @@ mod tests {
         let trace = Trace::default();
         let mut backend = Backend::open(&opts).await?;
         let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
-        let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
         let (session, events, mut peer) = pair(&opts, &trace);
         let session = session.with_observer(obs_tx);
 
@@ -753,7 +791,7 @@ mod tests {
 
         timeout(Duration::from_secs(5), async {
             tokio::try_join!(
-                session.run_with_control(&mut backend, events, Some(ctrl_rx)),
+                session.run_with_control(&mut backend, events, Some(&mut ctrl_rx)),
                 driver
             )
         })

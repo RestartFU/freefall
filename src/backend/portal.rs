@@ -959,9 +959,7 @@ impl EisActor {
         };
         kb.key(code, state);
         slot.device.device().frame(self.connection.serial(), ts);
-        self.connection
-            .flush()
-            .map_err(|e| anyhow!("EIS flush failed: {e}"))?;
+        flush(&self.connection)?;
         if down {
             self.held_keys.insert(code);
         } else {
@@ -1004,9 +1002,7 @@ impl EisActor {
                         .context("EIS pointer_absolute interface missing")?;
                     ptr.motion_absolute(x, y);
                     slot.device.device().frame(self.connection.serial(), ts);
-                    self.connection
-                        .flush()
-                        .map_err(|e| anyhow!("EIS flush failed: {e}"))?;
+                    flush(&self.connection)?;
                     Ok(())
                 })();
                 let _ = reply.send(res);
@@ -1030,9 +1026,7 @@ impl EisActor {
                     };
                     btn.button(code, state);
                     slot.device.device().frame(self.connection.serial(), ts);
-                    self.connection
-                        .flush()
-                        .map_err(|e| anyhow!("EIS flush failed: {e}"))?;
+                    flush(&self.connection)?;
                     if down {
                         self.held_buttons.insert(code);
                     } else {
@@ -1060,9 +1054,7 @@ impl EisActor {
                     // EIS uses 120 units per wheel detent; positive Y scrolls down (opposite to Skydive).
                     scroll.scroll_discrete(-dx * 120, -dy * 120);
                     slot.device.device().frame(self.connection.serial(), ts);
-                    self.connection
-                        .flush()
-                        .map_err(|e| anyhow!("EIS flush failed: {e}"))?;
+                    flush(&self.connection)?;
                     Ok(())
                 })();
                 let _ = reply.send(res);
@@ -1170,6 +1162,21 @@ impl EisActor {
             slot.stop_if_emulating(&self.connection);
         }
         let _ = self.connection.flush();
+    }
+}
+
+/// Sends queued input. Long text can fill the socket faster than the compositor reads it;
+/// the unsent part stays queued, so wait for room instead of cutting the text short.
+fn flush(connection: &reis::event::Connection) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match connection.flush().map_err(std::io::Error::from) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => bail!("EIS flush failed: {e}"),
+        }
     }
 }
 

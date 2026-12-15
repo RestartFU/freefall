@@ -24,6 +24,9 @@ use crate::{
     renderer::Renderer,
 };
 
+/// Shown while the service checks an action. It means nothing once the session is over.
+pub(crate) const SAFETY_CHECK: &str = "Safety check…";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
     Disconnected,
@@ -184,6 +187,7 @@ impl Session<'_> {
         mut input: mpsc::Receiver<Value>,
         commands: mpsc::Sender<Value>,
     ) -> Result<()> {
+        let mut blocked = None;
         while let Some(packet) = input.recv().await {
             match packet["kind"].as_str().unwrap_or_default() {
                 "stats" => stats(self.trace, &packet),
@@ -233,6 +237,18 @@ impl Session<'_> {
                             if !reason.is_empty() {
                                 self.notify(SessionEvent::Log(format!("Session closed: {reason}")));
                             }
+                            // The service closes right after a block, before the command loop
+                            // gets to show it.
+                            if let Some(why) = blocked.take() {
+                                self.notify(SessionEvent::Status {
+                                    text: format!(
+                                        "Skydive's safety check blocked an action and ended the session. Press Start to continue.\n{why}"
+                                    )
+                                    .trim_end()
+                                    .to_owned(),
+                                    tone: Tone::Error,
+                                });
+                            }
                             ensure!(
                                 !reason.ends_with("_error"),
                                 "Skydive closed the session ({reason})"
@@ -248,6 +264,11 @@ impl Session<'_> {
                                 *self.ready.borrow(),
                                 "Received a command before session.created"
                             );
+                            if kind == "computer.safety.finished" {
+                                blocked = (event["outcome"] == "blocked").then(|| {
+                                    event["explanation"].as_str().unwrap_or_default().to_owned()
+                                });
+                            }
                             commands
                                 .try_send(event)
                                 .context("Command backlog exceeded")?;
@@ -283,9 +304,9 @@ impl Session<'_> {
                     });
                 }
                 "computer.safety.started" => {
-                    backend.status("Safety check…", Tone::Warning).await;
+                    backend.status(SAFETY_CHECK, Tone::Warning).await;
                     self.notify(SessionEvent::Status {
-                        text: "Safety check…".into(),
+                        text: SAFETY_CHECK.into(),
                         tone: Tone::Warning,
                     });
                 }
@@ -588,6 +609,34 @@ mod tests {
         })
         .await??;
         assert_eq!(backend.step, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_block_that_ends_the_session_is_the_last_status() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (session, events, peer) = pair(&opts, &trace);
+        let (observer, mut seen) = mpsc::unbounded_channel();
+        let session = session.with_observer(observer);
+        for event in [
+            json!({"type":"session.created"}),
+            json!({"type":"computer.safety.started"}),
+            json!({"type":"computer.safety.finished","outcome":"blocked","explanation":"Reason: unclear"}),
+            json!({"type":"session.closed","reason":"server_closed"}),
+        ] {
+            receive(&peer, event).await?;
+        }
+        timeout(Duration::from_secs(5), session.run(&mut backend, events)).await??;
+        let mut last = None;
+        while let Ok(event) = seen.try_recv() {
+            if let SessionEvent::Status { text, .. } = event {
+                last = Some(text);
+            }
+        }
+        let last = last.context("No status")?;
+        assert!(last.contains("ended the session") && last.ends_with("Reason: unclear"));
         Ok(())
     }
 

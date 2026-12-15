@@ -327,6 +327,7 @@ impl BarState {
                     ConnectionState::Disconnected => {
                         if self.status_line == "Connecting to Skydive…"
                             || self.status_line == "Connected to Skydive"
+                            || self.status_line == crate::session::SAFETY_CHECK
                         {
                             self.status_line = if self.wake_word && self.wake_ready {
                                 self.wake_standby_status()
@@ -2149,6 +2150,8 @@ mod tests {
             tone: Tone::Warning,
         });
         assert_eq!(state.logs.back().unwrap().kind, LogKind::Warning);
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        assert_eq!(state.status_line, "Disconnected");
 
         state.apply_event(SessionEvent::Cleared);
         assert_eq!(state.status_line, "Overlay cleared");

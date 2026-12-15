@@ -4,6 +4,7 @@
 //! combined with `org.freedesktop.portal.RemoteDesktop` + `libei` (`reis`)
 //! (with D-Bus `Notify*` fallback) for input.
 use std::{
+    cell::Cell,
     collections::{BTreeSet, HashMap},
     env, fs,
     io::{Cursor as IoCursor, Read, Seek, SeekFrom, Write},
@@ -12,6 +13,7 @@ use std::{
         unix::{fs::OpenOptionsExt, net::UnixStream},
     },
     path::PathBuf,
+    rc::Rc,
     sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
@@ -784,7 +786,9 @@ enum EisCommand {
 struct EisDeviceSlot {
     device: EiDevice,
     resumed: bool,
-    emulating: bool,
+    /// Shared by every slot backed by the same device. Mutter exposes motion, buttons
+    /// and scrolling as one device and disconnects clients that start it twice.
+    emulating: Rc<Cell<bool>>,
 }
 
 impl EisDeviceSlot {
@@ -794,20 +798,20 @@ impl EisDeviceSlot {
         sequence: &mut u32,
     ) -> Result<()> {
         ensure!(self.resumed, "EIS device is paused by compositor");
-        if !self.emulating {
+        if !self.emulating.get() {
             *sequence = sequence.wrapping_add(1);
             self.device
                 .device()
                 .start_emulating(conn.serial(), *sequence);
-            self.emulating = true;
+            self.emulating.set(true);
         }
         Ok(())
     }
 
     fn stop_if_emulating(&mut self, conn: &reis::event::Connection) {
-        if self.emulating {
+        if self.emulating.get() {
             self.device.device().stop_emulating(conn.serial());
-            self.emulating = false;
+            self.emulating.set(false);
         }
     }
 }
@@ -853,25 +857,26 @@ impl EisActor {
             }
             EiEvent::DeviceAdded(added) => {
                 let dev = added.device;
+                let emulating = Rc::new(Cell::new(false));
                 if dev.interface::<ei::PointerAbsolute>().is_some() {
                     self.pointer_abs = Some(EisDeviceSlot {
                         device: dev.clone(),
                         resumed: false,
-                        emulating: false,
+                        emulating: emulating.clone(),
                     });
                 }
                 if dev.interface::<ei::Button>().is_some() {
                     self.button = Some(EisDeviceSlot {
                         device: dev.clone(),
                         resumed: false,
-                        emulating: false,
+                        emulating: emulating.clone(),
                     });
                 }
                 if dev.interface::<ei::Scroll>().is_some() {
                     self.scroll = Some(EisDeviceSlot {
                         device: dev.clone(),
                         resumed: false,
-                        emulating: false,
+                        emulating: emulating.clone(),
                     });
                 }
                 if dev.interface::<ei::Keyboard>().is_some() {
@@ -884,7 +889,7 @@ impl EisActor {
                     self.keyboard = Some(EisDeviceSlot {
                         device: dev,
                         resumed: false,
-                        emulating: false,
+                        emulating: emulating.clone(),
                     });
                 }
             }
@@ -915,7 +920,7 @@ impl EisActor {
                 {
                     if slot.device == paused.device {
                         slot.resumed = false;
-                        slot.emulating = false;
+                        slot.emulating.set(false);
                     }
                 }
             }
@@ -1315,10 +1320,18 @@ async fn run_eis_actor(
                 match ev {
                     Ok(Some(ev)) => {
                         if !actor.handle_event(ev).unwrap_or(false) {
+                            eprintln!("[INPUT] The desktop disconnected Freefall's input devices");
                             break;
                         }
                     }
-                    _ => break,
+                    Ok(None) => {
+                        eprintln!("[INPUT] The desktop closed the input connection");
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("[INPUT] Input connection failed: {e:#}");
+                        break;
+                    }
                 }
             }
             cmd = rx.recv() => {

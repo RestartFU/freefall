@@ -119,6 +119,18 @@ pub fn log(trace: &Trace, message: &str) {
     trace.record("ui", &json!({"message":message}));
 }
 
+/// Explains a safety check that did not allow the action, in case the session ends with it.
+fn refusal(event: &Value) -> Option<String> {
+    let what = match event["outcome"].as_str()? {
+        "allowed" => return None,
+        "blocked" => "Skydive's safety check blocked an action and ended the session.",
+        _ => "Skydive's safety check was unavailable, so it ended the session.",
+    };
+    let why = event["explanation"].as_str().unwrap_or_default();
+    let text = format!("{what} Press Start to continue.\n{why}");
+    Some(text.trim_end().to_owned())
+}
+
 impl Session<'_> {
     pub fn with_observer(mut self, observer: mpsc::UnboundedSender<SessionEvent>) -> Self {
         self.observer = Some(observer);
@@ -187,7 +199,7 @@ impl Session<'_> {
         mut input: mpsc::Receiver<Value>,
         commands: mpsc::Sender<Value>,
     ) -> Result<()> {
-        let mut blocked = None;
+        let mut refused = None;
         while let Some(packet) = input.recv().await {
             match packet["kind"].as_str().unwrap_or_default() {
                 "stats" => stats(self.trace, &packet),
@@ -237,15 +249,11 @@ impl Session<'_> {
                             if !reason.is_empty() {
                                 self.notify(SessionEvent::Log(format!("Session closed: {reason}")));
                             }
-                            // The service closes right after a block, before the command loop
-                            // gets to show it.
-                            if let Some(why) = blocked.take() {
+                            // The service closes right after a failed check, before the
+                            // command loop gets to show it.
+                            if let Some(text) = refused.take() {
                                 self.notify(SessionEvent::Status {
-                                    text: format!(
-                                        "Skydive's safety check blocked an action and ended the session. Press Start to continue.\n{why}"
-                                    )
-                                    .trim_end()
-                                    .to_owned(),
+                                    text,
                                     tone: Tone::Error,
                                 });
                             }
@@ -265,9 +273,7 @@ impl Session<'_> {
                                 "Received a command before session.created"
                             );
                             if kind == "computer.safety.finished" {
-                                blocked = (event["outcome"] == "blocked").then(|| {
-                                    event["explanation"].as_str().unwrap_or_default().to_owned()
-                                });
+                                refused = refusal(&event);
                             }
                             commands
                                 .try_send(event)
@@ -636,7 +642,11 @@ mod tests {
             }
         }
         let last = last.context("No status")?;
-        assert!(last.contains("ended the session") && last.ends_with("Reason: unclear"));
+        assert!(last.contains("blocked an action") && last.ends_with("Reason: unclear"));
+        assert!(
+            refusal(&json!({"outcome":"unavailable"})).is_some_and(|t| t.contains("unavailable"))
+        );
+        assert_eq!(refusal(&json!({"outcome":"allowed"})), None);
         Ok(())
     }
 

@@ -29,7 +29,6 @@ use ashpd::desktop::{
         Stream as PortalStream,
     },
 };
-use futures_util::StreamExt;
 use image::RgbaImage;
 use pipewire::{
     channel as pw_channel,
@@ -50,11 +49,16 @@ use pipewire::{
     stream::{StreamFlags, StreamRc, StreamState},
 };
 use reis::{
-    ei,
+    PendingRequestResult, ei,
     enumflags2::BitFlags,
-    event::{Device as EiDevice, DeviceCapability, EiEvent, Region as ReisRegion},
+    event::{
+        Connection as EiConnection, Device as EiDevice, DeviceCapability, EiEvent,
+        EiEventConverter, Region as ReisRegion,
+    },
+    handshake::EiHandshaker,
 };
 use tokio::{
+    io::{Interest, unix::AsyncFd},
     runtime::Handle,
     sync::{mpsc, oneshot},
     time::timeout,
@@ -234,6 +238,12 @@ fn save_restore_token(file_name: &str, token: Option<&str>) {
     let Some(dir) = state_dir() else { return };
     if let Err(e) = save_restore_token_to(&dir, file_name, token) {
         eprintln!("[PORTAL] Could not save restore token: {e:#}");
+    }
+}
+
+fn clear_restore_token(file_name: &str) {
+    if let Some(dir) = state_dir() {
+        let _ = fs::remove_file(dir.join(file_name));
     }
 }
 
@@ -1158,6 +1168,86 @@ impl EisActor {
     }
 }
 
+/// Reads EIS events without losing wakeups.
+///
+/// The stream in `reis::tokio` returns `Pending` without registering a waker when
+/// a readiness notification yields no complete message, which happens whenever an
+/// earlier read already drained the socket. Device discovery then stalls until an
+/// unrelated timer fires. Waiting for readiness again in a loop avoids that.
+struct EisReader {
+    fd: AsyncFd<ei::Context>,
+}
+
+impl EisReader {
+    fn new(context: ei::Context) -> Result<Self> {
+        Ok(Self {
+            // SAFETY: the context owns its socket and returns the same descriptor until drop.
+            fd: unsafe { AsyncFd::register_with_interest(context, Interest::READABLE) }
+                .map_err(std::io::Error::from)?,
+        })
+    }
+
+    /// Next protocol event, or `None` at end of file. Cancel safe.
+    async fn next(&mut self) -> Result<Option<ei::Event>> {
+        loop {
+            match self.fd.get_ref().pending_event() {
+                Some(PendingRequestResult::Request(event)) => return Ok(Some(event)),
+                Some(PendingRequestResult::ParseError(e)) => bail!("EIS protocol error: {e}"),
+                // Events for objects that were just destroyed are harmless.
+                Some(PendingRequestResult::InvalidObject(_)) => continue,
+                None => {}
+            }
+            let mut guard = self.fd.readable().await?;
+            match guard.get_inner().read() {
+                Ok(_) => guard.clear_ready(),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+struct EisEvents {
+    reader: EisReader,
+    converter: EiEventConverter,
+}
+
+impl EisEvents {
+    async fn handshake(context: ei::Context) -> Result<(EiConnection, Self)> {
+        let mut reader = EisReader::new(context)?;
+        let mut handshaker = EiHandshaker::new("freefall", ei::handshake::ContextType::Sender);
+        loop {
+            let event = reader
+                .next()
+                .await?
+                .context("EIS connection closed during handshake")?;
+            if let Some(response) = handshaker
+                .handle_event(event)
+                .map_err(|e| anyhow!("EIS handshake failed: {e}"))?
+            {
+                let converter = EiEventConverter::new(reader.fd.get_ref(), response);
+                let connection = converter.connection().clone();
+                return Ok((connection, Self { reader, converter }));
+            }
+        }
+    }
+
+    /// Next high-level event, or `None` at end of file. Cancel safe.
+    async fn next(&mut self) -> Result<Option<EiEvent>> {
+        loop {
+            if let Some(event) = self.converter.next_event() {
+                return Ok(Some(event));
+            }
+            let Some(event) = self.reader.next().await? else {
+                return Ok(None);
+            };
+            self.converter
+                .handle_event(event)
+                .map_err(|e| anyhow!("EIS protocol error: {e}"))?;
+        }
+    }
+}
+
 async fn run_eis_actor(
     eis_fd: OwnedFd,
     mapping_id: Option<String>,
@@ -1170,13 +1260,10 @@ async fn run_eis_actor(
         stream.set_nonblocking(true)?;
         let context =
             ei::Context::new(stream).map_err(|e| anyhow!("Failed to create EIS context: {e}"))?;
-        let (connection, mut events) = timeout(
-            Duration::from_secs(3),
-            context.handshake_tokio("freefall", ei::handshake::ContextType::Sender),
-        )
-        .await
-        .context("EIS handshake timed out")?
-        .map_err(|e| anyhow!("EIS handshake failed: {e}"))?;
+        let (connection, mut events) =
+            timeout(Duration::from_secs(3), EisEvents::handshake(context))
+                .await
+                .context("EIS handshake timed out")??;
 
         let mut actor = EisActor {
             connection,
@@ -1198,14 +1285,9 @@ async fn run_eis_actor(
             let Ok(next) = tokio::time::timeout_at(deadline, events.next()).await else {
                 break;
             };
-            match next {
-                Some(Ok(ev)) => {
-                    if !actor.handle_event(ev)? {
-                        bail!("EIS server disconnected during device discovery");
-                    }
-                }
-                Some(Err(e)) => bail!("EIS protocol error: {e}"),
-                None => bail!("EIS connection closed during device discovery"),
+            let event = next?.context("EIS connection closed during device discovery")?;
+            if !actor.handle_event(event)? {
+                bail!("EIS server disconnected during device discovery");
             }
         }
         ensure!(
@@ -1231,7 +1313,7 @@ async fn run_eis_actor(
         tokio::select! {
             ev = events.next() => {
                 match ev {
-                    Some(Ok(ev)) => {
+                    Ok(Some(ev)) => {
                         if !actor.handle_event(ev).unwrap_or(false) {
                             break;
                         }
@@ -1598,6 +1680,16 @@ pub async fn open() -> Result<PortalOpenResult> {
         .map_err(|e| anyhow!("RemoteDesktop Start failed: {e}"))?
         .response()
         .map_err(|e| anyhow!("RemoteDesktop permission denied or cancelled: {e}"))?;
+    // A saved view-only grant would be restored silently on every later connection,
+    // so only keep grants that can control the desktop.
+    let granted = started.devices();
+    if !granted.contains(DeviceType::KEYBOARD) || !granted.contains(DeviceType::POINTER) {
+        clear_restore_token(REMOTE_DESKTOP_TOKEN_FILE);
+        let _ = session.close().await;
+        bail!(
+            "The screen was shared without keyboard and mouse control. Connect again and turn on \u{201c}Allow Remote Interaction\u{201d} in the share dialog"
+        );
+    }
     save_restore_token(REMOTE_DESKTOP_TOKEN_FILE, started.restore_token());
 
     let stream = started
@@ -1625,28 +1717,16 @@ pub async fn open() -> Result<PortalOpenResult> {
         .await
     {
         Ok(eis_fd) => {
-            match EisClient::connect(
+            // The portal refuses D-Bus Notify* calls once ConnectToEIS has succeeded, so
+            // falling back here would leave a session whose every input fails.
+            let eis = EisClient::connect(
                 eis_fd,
                 stream.mapping_id().map(ToOwned::to_owned),
                 logical_rect,
             )
             .await
-            {
-                Ok(eis) => PortalInputTransport::Eis(eis),
-                Err(e) => {
-                    eprintln!(
-                        "[INPUT] EIS handshake failed ({e:#}); falling back to RemoteDesktop D-Bus"
-                    );
-                    PortalInputTransport::Dbus(DbusPortalInput {
-                        proxy: remote_desktop,
-                        session,
-                        node_id: stream.pipe_wire_node_id(),
-                        logical_size,
-                        held_buttons: BTreeSet::new(),
-                        held_keys: BTreeSet::new(),
-                    })
-                }
-            }
+            .context("Desktop input error")?;
+            PortalInputTransport::Eis(eis)
         }
         Err(e) => {
             eprintln!("[INPUT] ConnectToEIS unavailable ({e}); using RemoteDesktop D-Bus input");

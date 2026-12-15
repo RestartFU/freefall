@@ -28,9 +28,9 @@ use crate::{
 };
 
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
-const BAR_WIDTH: f32 = 624.0;
-const BAR_HEIGHT_INITIAL: f32 = 163.0;
-const LOG_HEIGHT: f32 = 132.0;
+const BAR_WIDTH: f32 = 680.0;
+const BAR_HEIGHT_INITIAL: f32 = 104.0;
+const LOG_HEIGHT: f32 = 220.0;
 
 /// Detects two Escape presses within a short window (`Esc Esc` emergency stop).
 #[derive(Clone, Debug)]
@@ -198,6 +198,19 @@ impl BarState {
             self.connection,
             ConnectionState::Connecting | ConnectionState::Connected
         )
+    }
+
+    /// Text worth its own message area, beyond the plain connection state.
+    pub fn headline(&self) -> Option<(&str, Tone)> {
+        const ROUTINE: [&str; 5] = [
+            "",
+            "Connecting to Skydive…",
+            "Connected to Skydive",
+            "Disconnected",
+            "Overlay cleared",
+        ];
+        (!ROUTINE.contains(&self.status_line.as_str()))
+            .then_some((self.status_line.as_str(), self.status_tone))
     }
 
     pub fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {
@@ -892,17 +905,19 @@ fn spawn_driver(
 struct BarApp {
     state: BarState,
     palette: Palette,
-    wordmark: egui::TextureHandle,
+    mark: egui::TextureHandle,
     actions: mpsc::UnboundedSender<BarAction>,
     events: mpsc::UnboundedReceiver<BarEvent>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
     requested_height: f32,
+    live_since: Option<Instant>,
+    focused_once: bool,
 }
 
 impl BarApp {
     fn new(
         opts: Options,
-        wordmark: egui::TextureHandle,
+        mark: egui::TextureHandle,
         actions: mpsc::UnboundedSender<BarAction>,
         events: mpsc::UnboundedReceiver<BarEvent>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
@@ -910,11 +925,13 @@ impl BarApp {
         Self {
             palette: Palette::for_theme(opts.bar_theme),
             state: BarState::new(opts),
-            wordmark,
+            mark,
             actions,
             events,
             repaint,
             requested_height: BAR_HEIGHT_INITIAL,
+            live_since: None,
+            focused_once: false,
         }
     }
 
@@ -926,13 +943,17 @@ impl BarApp {
         while let Ok(event) = self.events.try_recv() {
             self.state.apply_bar_event(event);
         }
+        if self.state.connection == ConnectionState::Connected {
+            self.live_since.get_or_insert_with(Instant::now);
+        } else {
+            self.live_since = None;
+        }
     }
 
-    fn mode_badge(&self) -> &'static str {
+    fn target(&self) -> &'static str {
         match self.state.base_opts.mode {
-            Mode::Linux => "Linux",
-            Mode::Windows => "Windows",
-            Mode::Sandbox => "Sandbox",
+            Mode::Linux | Mode::Windows => "this desktop",
+            Mode::Sandbox => "sandbox",
             Mode::Android => "Android",
         }
     }
@@ -950,6 +971,324 @@ impl BarApp {
         ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
     }
+
+    fn prompt_row(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            ui.set_min_height(CONTROL);
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let handle = ui
+                .add(
+                    egui::Image::new(&self.mark)
+                        .fit_to_exact_size(Vec2::splat(28.0))
+                        .alt_text("Freefall")
+                        .sense(Sense::drag()),
+                )
+                .on_hover_cursor(egui::CursorIcon::Grab);
+            if handle.drag_started() {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let state = self.state.connection;
+                let has_draft = !self.state.prompt_draft.trim().is_empty();
+
+                let session = session_button(ui, &p, state, has_draft);
+                // A double-click on Stop must not start a new session.
+                let repeated_start = state == ConnectionState::Disconnected
+                    && (session.double_clicked() || session.triple_clicked());
+                if session.clicked()
+                    && !repeated_start
+                    && let Some(action) = self.state.session_action()
+                {
+                    self.dispatch(action);
+                }
+
+                let mut submit = false;
+                if state == ConnectionState::Connected && has_draft {
+                    submit =
+                        icon_button(ui, &p, Icon::Send, "Send", IconStyle::Primary, true).clicked();
+                }
+
+                let input = ui.add_sized(
+                    Vec2::new(ui.available_width(), CONTROL),
+                    TextEdit::singleline(&mut self.state.prompt_draft)
+                        .font(FontId::proportional(17.0))
+                        .text_color(p.text)
+                        .frame(Frame::NONE)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .hint_text(
+                            RichText::new(if state == ConnectionState::Connected {
+                                "Ask a follow-up"
+                            } else {
+                                "What should Freefall do?"
+                            })
+                            .size(17.0)
+                            .color(p.faint),
+                        ),
+                );
+                if !self.focused_once {
+                    self.focused_once = true;
+                    input.request_focus();
+                }
+                submit |= input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if submit && let Some(action) = self.state.submit_prompt() {
+                    self.dispatch(action);
+                    input.request_focus();
+                }
+            });
+        });
+    }
+
+    fn message(&self, ui: &mut egui::Ui, armed: bool) {
+        let p = self.palette;
+        let (text, tone) = if armed {
+            ("Press Esc again to stop everything", Tone::Warning)
+        } else if let Some(headline) = self.state.headline() {
+            headline
+        } else {
+            return;
+        };
+        let (fill, color) = match tone {
+            Tone::Info => (p.surface, p.text),
+            Tone::Warning => (p.warn_bg, p.amber),
+            Tone::Error => (p.error_bg, p.red_text),
+        };
+        Frame::new()
+            .fill(fill)
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ScrollArea::vertical()
+                    .id_salt("message")
+                    .max_height(96.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(text).size(13.5).color(color)).wrap(),
+                        );
+                    });
+            });
+    }
+
+    fn connection_status(&self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let (label, color, pulse) = match self.state.connection {
+            ConnectionState::Disconnected => {
+                (format!("Ready on {}", self.target()), p.faint, false)
+            }
+            ConnectionState::Connecting => ("Connecting".to_owned(), p.amber, true),
+            ConnectionState::Connected => {
+                let secs = self.live_since.map_or(0, |t| t.elapsed().as_secs());
+                (
+                    format!("Live  {}:{:02}", secs / 60, secs % 60),
+                    p.live,
+                    true,
+                )
+            }
+            ConnectionState::Demo => ("Overlay preview".to_owned(), p.accent, false),
+        };
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+        if pulse {
+            let wave = (ui.input(|i| i.time) * 2.4).sin() as f32 * 0.5 + 0.5;
+            ui.painter()
+                .circle_filled(rect.center(), 4.5 + wave * 2.5, color.gamma_multiply(0.28));
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        ui.painter().circle_filled(rect.center(), 3.5, color);
+        ui.label(RichText::new(label).size(12.5).color(p.muted));
+    }
+
+    fn controls_row(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let ctx = ui.ctx().clone();
+        let running = self.state.is_active();
+        let wake_cfg = self.state.base_opts.wake_config();
+        ui.horizontal(|ui| {
+            ui.set_min_height(ICON_BUTTON);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            self.connection_status(ui);
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if icon_button(
+                    ui,
+                    &p,
+                    Icon::Close,
+                    "Close Freefall",
+                    IconStyle::Ghost,
+                    true,
+                )
+                .clicked()
+                {
+                    self.dispatch(BarAction::Shutdown);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                let style = if self.state.log_open {
+                    IconStyle::Selected
+                } else {
+                    IconStyle::Ghost
+                };
+                if icon_button(ui, &p, Icon::Activity, "Activity", style, true).clicked() {
+                    self.state.log_open = !self.state.log_open;
+                }
+                if icon_button(
+                    ui,
+                    &p,
+                    Icon::Clear,
+                    "Clear drawings from the screen",
+                    IconStyle::Ghost,
+                    true,
+                )
+                .clicked()
+                {
+                    self.dispatch(BarAction::ClearOverlay);
+                }
+                if icon_button(
+                    ui,
+                    &p,
+                    Icon::Preview,
+                    "Test drawing on the screen",
+                    IconStyle::Ghost,
+                    self.state.overlay,
+                )
+                .clicked()
+                {
+                    self.dispatch(BarAction::TestOverlay {
+                        overlay: self.state.overlay,
+                    });
+                }
+
+                ui.add_space(6.0);
+                let (line, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+                ui.painter().rect_filled(line, 0.0, p.border);
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.x = 4.0;
+
+                if self.state.base_opts.mode == Mode::Linux
+                    && crate::backend::capture::current_compositor()
+                        == crate::backend::capture::Compositor::Hyprland
+                {
+                    let chip = toggle_chip(
+                        ui,
+                        &p,
+                        &mut self.state.hyprland_bindings,
+                        Icon::Keyboard,
+                        "Shortcuts",
+                        !running,
+                        false,
+                    )
+                    .on_hover_text("Share described Hyprland Super shortcuts on the next session");
+                    if chip.clicked() {
+                        self.dispatch(BarAction::UpdatePrefs {
+                            overlay: self.state.overlay,
+                            hyprland_bindings: self.state.hyprland_bindings,
+                        });
+                    }
+                }
+
+                let overlay_supported = self.state.base_opts.mode != Mode::Android;
+                let local_actions = self.state.base_opts.has_local_actions() && self.state.overlay;
+                let chip = toggle_chip(
+                    ui,
+                    &p,
+                    &mut self.state.overlay,
+                    Icon::Pen,
+                    if local_actions { "Draw + @ff" } else { "Draw" },
+                    !running && overlay_supported,
+                    false,
+                )
+                .on_hover_text(if local_actions {
+                    "Let Freefall draw over your screen and run configured @ff actions"
+                } else {
+                    "Let Freefall draw over your screen. Clicks pass through"
+                });
+                if chip.clicked() {
+                    self.dispatch(BarAction::UpdatePrefs {
+                        overlay: self.state.overlay,
+                        hyprland_bindings: self.state.hyprland_bindings,
+                    });
+                }
+
+                let mut wake = self.state.wake_word;
+                let waiting = self.state.wake_word && !self.state.wake_ready;
+                let chip = toggle_chip(ui, &p, &mut wake, Icon::Wave, "Wake word", true, waiting)
+                    .on_hover_text(format!(
+                        "Listen on this computer for “{}” to start and “{}” to stop",
+                        wake_cfg.primary_start_phrase(),
+                        wake_cfg.primary_stop_phrase()
+                    ));
+                if chip.clicked() {
+                    let action = self.state.toggle_wake_word(wake);
+                    self.dispatch(action);
+                }
+
+                toggle_chip(
+                    ui,
+                    &p,
+                    &mut self.state.mic,
+                    Icon::Mic,
+                    "Mic",
+                    !running,
+                    false,
+                )
+                .on_hover_text(if running {
+                    "Stop the session to change the microphone"
+                } else {
+                    "Talk to Freefall during the next session"
+                });
+            });
+        });
+    }
+
+    fn activity(&self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        ScrollArea::vertical()
+            .id_salt("activity")
+            .max_height(LOG_HEIGHT)
+            .min_scrolled_height(LOG_HEIGHT)
+            .auto_shrink([false, true])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                if self.state.logs.is_empty() {
+                    ui.label(
+                        RichText::new("Your requests and Freefall’s replies will show up here.")
+                            .size(13.0)
+                            .color(p.muted),
+                    );
+                }
+                for entry in &self.state.logs {
+                    let bubble = match entry.kind {
+                        LogKind::User => Some((p.primary, p.on_primary, Align::Max)),
+                        LogKind::Reply => Some((p.surface, p.text, Align::Min)),
+                        _ => None,
+                    };
+                    if let Some((fill, color, align)) = bubble {
+                        let text = entry.text.strip_prefix("You: ").unwrap_or(&entry.text);
+                        ui.with_layout(Layout::top_down(align), |ui| {
+                            Frame::new()
+                                .fill(fill)
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(BAR_WIDTH * 0.7);
+                                    ui.label(RichText::new(text).size(13.5).color(color));
+                                });
+                        });
+                    } else {
+                        let color = match entry.kind {
+                            LogKind::Warning => p.amber,
+                            LogKind::Error => p.red_text,
+                            _ => p.muted,
+                        };
+                        ui.label(RichText::new(&entry.text).size(12.5).color(color));
+                    }
+                }
+            });
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -957,7 +1296,6 @@ struct Palette {
     dark: bool,
     panel: Color32,
     surface: Color32,
-    input: Color32,
     border: Color32,
     text: Color32,
     muted: Color32,
@@ -966,113 +1304,56 @@ struct Palette {
     on_primary: Color32,
     accent: Color32,
     accent_bg: Color32,
+    live: Color32,
     amber: Color32,
     warn_bg: Color32,
-    red: Color32,
     red_text: Color32,
-    log_bg: Color32,
+    error_bg: Color32,
 }
 
 impl Palette {
     const LIGHT: Self = Self {
         dark: false,
-        panel: Color32::from_rgb(248, 250, 253),
-        surface: Color32::from_rgb(234, 240, 248),
-        input: Color32::WHITE,
-        border: Color32::from_rgb(203, 214, 229),
-        text: Color32::from_rgb(20, 31, 50),
-        muted: Color32::from_rgb(88, 104, 130),
-        faint: Color32::from_rgb(157, 170, 190),
-        primary: Color32::from_rgb(14, 126, 235),
+        panel: Color32::from_rgb(253, 253, 254),
+        surface: Color32::from_rgb(241, 242, 245),
+        border: Color32::from_rgb(221, 223, 229),
+        text: Color32::from_rgb(22, 24, 29),
+        muted: Color32::from_rgb(92, 97, 109),
+        faint: Color32::from_rgb(138, 143, 155),
+        primary: Color32::from_rgb(9, 107, 250),
         on_primary: Color32::WHITE,
-        accent: Color32::from_rgb(10, 108, 208),
-        accent_bg: Color32::from_rgb(221, 237, 255),
-        amber: Color32::from_rgb(178, 92, 0),
-        warn_bg: Color32::from_rgb(255, 240, 212),
-        red: Color32::from_rgb(217, 45, 45),
-        red_text: Color32::from_rgb(186, 32, 32),
-        log_bg: Color32::from_rgb(239, 244, 250),
+        accent: Color32::from_rgb(8, 92, 214),
+        accent_bg: Color32::from_rgb(226, 238, 255),
+        live: Color32::from_rgb(240, 92, 24),
+        amber: Color32::from_rgb(148, 80, 0),
+        warn_bg: Color32::from_rgb(255, 243, 220),
+        red_text: Color32::from_rgb(181, 32, 32),
+        error_bg: Color32::from_rgb(254, 234, 233),
     };
 
     const DARK: Self = Self {
         dark: true,
-        panel: Color32::from_rgb(18, 22, 31),
-        surface: Color32::from_rgb(30, 38, 53),
-        input: Color32::from_rgb(12, 16, 24),
-        border: Color32::from_rgb(52, 65, 87),
-        text: Color32::from_rgb(236, 241, 249),
-        muted: Color32::from_rgb(150, 164, 186),
-        faint: Color32::from_rgb(92, 105, 127),
-        primary: Color32::from_rgb(16, 138, 150),
+        panel: Color32::from_rgb(22, 23, 27),
+        surface: Color32::from_rgb(36, 38, 44),
+        border: Color32::from_rgb(54, 57, 65),
+        text: Color32::from_rgb(240, 241, 244),
+        muted: Color32::from_rgb(163, 167, 178),
+        faint: Color32::from_rgb(120, 125, 137),
+        primary: Color32::from_rgb(28, 112, 240),
         on_primary: Color32::WHITE,
-        accent: Color32::from_rgb(64, 220, 240),
-        accent_bg: Color32::from_rgb(16, 56, 62),
-        amber: Color32::from_rgb(242, 163, 58),
-        warn_bg: Color32::from_rgb(66, 36, 14),
-        red: Color32::from_rgb(214, 58, 58),
-        red_text: Color32::from_rgb(255, 140, 140),
-        log_bg: Color32::from_rgb(12, 16, 24),
+        accent: Color32::from_rgb(130, 186, 255),
+        accent_bg: Color32::from_rgb(27, 48, 79),
+        live: Color32::from_rgb(255, 127, 62),
+        amber: Color32::from_rgb(247, 190, 104),
+        warn_bg: Color32::from_rgb(58, 43, 22),
+        red_text: Color32::from_rgb(255, 157, 151),
+        error_bg: Color32::from_rgb(66, 31, 32),
     };
 
     fn for_theme(theme: BarTheme) -> Self {
         match theme {
             BarTheme::Light => Self::LIGHT,
             BarTheme::Dark => Self::DARK,
-        }
-    }
-
-    fn primary_tint(&self) -> Tint {
-        Tint::solid(self.primary, self.on_primary)
-    }
-
-    fn danger_tint(&self) -> Tint {
-        Tint::solid(self.red, Color32::WHITE)
-    }
-
-    fn secondary_tint(&self) -> Tint {
-        Tint {
-            fill: self.surface,
-            stroke: self.border,
-            text: self.text,
-        }
-    }
-
-    fn accent_tint(&self) -> Tint {
-        Tint {
-            fill: self.accent_bg,
-            stroke: mix(self.accent_bg, self.accent, 0.45),
-            text: self.accent,
-        }
-    }
-
-    fn warning_tint(&self) -> Tint {
-        Tint {
-            fill: self.warn_bg,
-            stroke: mix(self.warn_bg, self.amber, 0.55),
-            text: self.amber,
-        }
-    }
-
-    fn off_tint(&self) -> Tint {
-        Tint {
-            fill: self.surface,
-            stroke: self.border,
-            text: self.muted,
-        }
-    }
-
-    fn ghost_tint(&self) -> Tint {
-        Tint::solid(Color32::TRANSPARENT, self.muted)
-    }
-
-    fn disabled(&self, tint: Tint) -> Tint {
-        if tint.fill == Color32::TRANSPARENT {
-            return Tint::solid(Color32::TRANSPARENT, self.faint);
-        }
-        Tint {
-            fill: mix(tint.fill, self.panel, 0.6),
-            stroke: mix(tint.stroke, self.panel, 0.6),
-            text: mix(tint.text, self.panel, 0.5),
         }
     }
 }
@@ -1082,187 +1363,142 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()))
 }
 
+/// Line icons painted as shapes, so they stay sharp at any scale.
 #[derive(Clone, Copy)]
-struct Tint {
-    fill: Color32,
-    stroke: Color32,
-    text: Color32,
+enum Icon {
+    Mic,
+    Wave,
+    Pen,
+    Keyboard,
+    Preview,
+    Clear,
+    Activity,
+    Close,
+    Send,
 }
 
-impl Tint {
-    const fn solid(fill: Color32, text: Color32) -> Self {
-        Self {
-            fill,
-            stroke: fill,
-            text,
+/// Paints `icon` on a 16-unit grid centered on `center`.
+fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    let at = |x: f32, y: f32| center + Vec2::new(x - 8.0, y - 8.0);
+    let path = |points: &[(f32, f32)]| {
+        painter.add(egui::Shape::line(
+            points.iter().map(|&(x, y)| at(x, y)).collect(),
+            stroke,
+        ));
+    };
+    match icon {
+        Icon::Mic => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(at(5.75, 1.5), at(10.25, 9.5)),
+                2.25,
+                stroke,
+                StrokeKind::Middle,
+            );
+            let cup: Vec<_> = (0..=12)
+                .map(|i| {
+                    let a = std::f32::consts::PI * i as f32 / 12.0;
+                    (8.0 + 4.75 * a.cos(), 7.5 + 4.75 * a.sin())
+                })
+                .collect();
+            path(&cup);
+            path(&[(8.0, 12.25), (8.0, 14.5)]);
+        }
+        Icon::Wave => {
+            for (x, h) in [(2.0, 1.5), (5.0, 4.0), (8.0, 6.0), (11.0, 3.0), (14.0, 1.5)] {
+                path(&[(x, 8.0 - h), (x, 8.0 + h)]);
+            }
+        }
+        Icon::Pen => {
+            path(&[
+                (2.5, 13.5),
+                (3.5, 10.0),
+                (11.0, 2.5),
+                (13.5, 5.0),
+                (6.0, 12.5),
+                (2.5, 13.5),
+            ]);
+            path(&[(9.0, 4.5), (11.5, 7.0)]);
+        }
+        Icon::Keyboard => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(at(1.5, 3.5), at(14.5, 12.5)),
+                2.0,
+                stroke,
+                StrokeKind::Middle,
+            );
+            path(&[(5.0, 10.0), (11.0, 10.0)]);
+            for x in [4.5, 8.0, 11.5] {
+                painter.circle_filled(at(x, 6.75), 0.9, color);
+            }
+        }
+        Icon::Preview => {
+            // Corner marks around a point: a target on the screen.
+            for (x, y, dx, dy) in [
+                (2.5, 2.5, 3.0, 3.0),
+                (13.5, 2.5, -3.0, 3.0),
+                (2.5, 13.5, 3.0, -3.0),
+                (13.5, 13.5, -3.0, -3.0),
+            ] {
+                path(&[(x + dx, y), (x, y), (x, y + dy)]);
+            }
+            painter.circle_filled(at(8.0, 8.0), 2.0, color);
+        }
+        Icon::Clear => {
+            path(&[
+                (6.0, 13.0),
+                (2.5, 9.5),
+                (9.0, 3.0),
+                (13.5, 7.5),
+                (8.0, 13.0),
+                (6.0, 13.0),
+            ]);
+            path(&[(5.75, 6.25), (10.25, 10.75)]);
+            path(&[(8.0, 13.0), (14.0, 13.0)]);
+        }
+        Icon::Activity => {
+            path(&[(2.5, 4.0), (13.5, 4.0)]);
+            path(&[(2.5, 8.0), (13.5, 8.0)]);
+            path(&[(2.5, 12.0), (9.0, 12.0)]);
+        }
+        Icon::Close => {
+            path(&[(4.0, 4.0), (12.0, 12.0)]);
+            path(&[(12.0, 4.0), (4.0, 12.0)]);
+        }
+        Icon::Send => {
+            path(&[(8.0, 13.0), (8.0, 3.0)]);
+            path(&[(4.0, 7.0), (8.0, 3.0), (12.0, 7.0)]);
         }
     }
-
-    fn pressed(self, amount: f32) -> Self {
-        if self.fill == Color32::TRANSPARENT {
-            return Self {
-                fill: self.text.gamma_multiply(amount),
-                ..self
-            };
-        }
-        Self {
-            fill: mix(self.fill, self.text, amount),
-            stroke: mix(self.stroke, self.text, amount),
-            text: self.text,
-        }
-    }
 }
 
-/// Shapes drawn instead of glyphs the bundled fonts lack.
-#[derive(Clone, Copy)]
-enum Lead {
-    None,
-    Dot { filled: bool },
-    Spinner,
-    Stop,
-    Chevron { open: bool },
+#[derive(Clone, Copy, PartialEq)]
+enum IconStyle {
+    Ghost,
+    Selected,
+    Primary,
 }
 
-#[derive(Clone, Copy)]
-struct ButtonSpec {
-    font: f32,
-    height: f32,
-    min_width: f32,
-    pad: f32,
-    radius: u8,
+const CONTROL: f32 = 38.0;
+const ICON_BUTTON: f32 = 30.0;
+
+/// Eases the hover fill so controls respond without flashing.
+fn hover_amount(ui: &egui::Ui, response: &egui::Response, enabled: bool) -> f32 {
+    ui.ctx().animate_bool_with_time(
+        response.id.with("hover"),
+        enabled && (response.hovered() || response.has_focus()),
+        0.12,
+    )
 }
 
-impl ButtonSpec {
-    const ACTION: Self = Self {
-        font: 12.5,
-        height: 26.0,
-        min_width: 94.0,
-        pad: 12.0,
-        radius: 13,
-    };
-    const SEND: Self = Self {
-        font: 13.0,
-        height: 32.0,
-        min_width: 68.0,
-        pad: 14.0,
-        radius: 8,
-    };
-    const CHIP: Self = Self {
-        font: 12.0,
-        height: 24.0,
-        min_width: 0.0,
-        pad: 10.0,
-        radius: 12,
-    };
-    const GHOST: Self = Self {
-        font: 12.0,
-        height: 22.0,
-        min_width: 0.0,
-        pad: 6.0,
-        radius: 6,
-    };
-    const CLOSE: Self = Self {
-        font: 17.0,
-        height: 26.0,
-        min_width: 26.0,
-        pad: 6.0,
-        radius: 8,
-    };
-}
-
-const LEAD_SIZE: f32 = 7.0;
-const LEAD_GAP: f32 = 6.0;
-
-fn button(
-    ui: &mut egui::Ui,
-    label: &str,
-    tint: Tint,
-    lead: Lead,
-    enabled: bool,
-    spec: ButtonSpec,
-) -> egui::Response {
-    let font = FontId::proportional(spec.font);
-    let text_width = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), tint.text)
-        .size()
-        .x;
-    let lead_width = match lead {
-        Lead::None => 0.0,
-        _ => LEAD_SIZE + LEAD_GAP,
-    };
-    let width = (text_width + lead_width + spec.pad * 2.0).max(spec.min_width);
+fn clickable(ui: &mut egui::Ui, size: Vec2, enabled: bool, label: &str) -> egui::Response {
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, spec.height), sense);
+    let (_, response) = ui.allocate_exact_size(size, sense);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-
-    if ui.is_rect_visible(rect) {
-        let tint = if response.is_pointer_button_down_on() {
-            tint.pressed(0.2)
-        } else if response.hovered() && enabled {
-            tint.pressed(0.1)
-        } else {
-            tint
-        };
-        let painter = ui.painter();
-        painter.rect(
-            rect,
-            CornerRadius::same(spec.radius),
-            tint.fill,
-            Stroke::new(1.0, tint.stroke),
-            StrokeKind::Inside,
-        );
-        let galley = painter.layout_no_wrap(label.to_owned(), font, tint.text);
-        let content_width = galley.size().x + lead_width;
-        let left = rect.center().x - content_width / 2.0;
-        let center = Pos2::new(left + LEAD_SIZE / 2.0, rect.center().y);
-        match lead {
-            Lead::None => {}
-            Lead::Dot { filled: true } => {
-                painter.circle_filled(center, LEAD_SIZE / 2.0, tint.text);
-            }
-            Lead::Dot { filled: false } => {
-                painter.circle_stroke(center, LEAD_SIZE / 2.0 - 0.75, Stroke::new(1.5, tint.text));
-            }
-            Lead::Spinner => egui::Spinner::new()
-                .color(tint.text)
-                .paint_at(ui, egui::Rect::from_center_size(center, Vec2::splat(13.0))),
-            Lead::Stop => {
-                painter.rect_filled(
-                    egui::Rect::from_center_size(center, Vec2::splat(8.0)),
-                    CornerRadius::same(1),
-                    tint.text,
-                );
-            }
-            Lead::Chevron { open } => {
-                let r = LEAD_SIZE / 2.0;
-                let points = if open {
-                    vec![
-                        center + Vec2::new(-r, -r * 0.6),
-                        center + Vec2::new(r, -r * 0.6),
-                        center + Vec2::new(0.0, r * 0.8),
-                    ]
-                } else {
-                    vec![
-                        center + Vec2::new(-r * 0.6, -r),
-                        center + Vec2::new(r * 0.8, 0.0),
-                        center + Vec2::new(-r * 0.6, r),
-                    ]
-                };
-                painter.add(egui::Shape::convex_polygon(points, tint.text, Stroke::NONE));
-            }
-        }
-        painter.galley(
-            Pos2::new(left + lead_width, rect.center().y - galley.size().y / 2.0),
-            galley,
-            tint.text,
-        );
-    }
-
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -1270,95 +1506,164 @@ fn button(
     }
 }
 
+fn icon_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    icon: Icon,
+    label: &str,
+    style: IconStyle,
+    enabled: bool,
+) -> egui::Response {
+    let size = if style == IconStyle::Primary {
+        CONTROL
+    } else {
+        ICON_BUTTON
+    };
+    let response = clickable(ui, Vec2::splat(size), enabled, label);
+    let hover = hover_amount(ui, &response, enabled);
+    let (base, hovered, color) = match style {
+        IconStyle::Ghost => (p.panel, p.surface, mix(p.muted, p.text, hover)),
+        IconStyle::Selected => (p.accent_bg, mix(p.accent_bg, p.accent, 0.15), p.accent),
+        IconStyle::Primary => (p.primary, mix(p.primary, p.on_primary, 0.14), p.on_primary),
+    };
+    let color = if enabled {
+        color
+    } else {
+        mix(p.faint, p.panel, 0.45)
+    };
+    let radius = if style == IconStyle::Primary { 12 } else { 9 };
+    ui.painter().rect_filled(
+        response.rect,
+        CornerRadius::same(radius),
+        mix(base, hovered, hover),
+    );
+    paint_icon(ui.painter(), icon, response.rect.center(), color);
+    response.on_hover_text(label)
+}
+
 fn toggle_chip(
     ui: &mut egui::Ui,
-    palette: &Palette,
+    p: &Palette,
     selected: &mut bool,
+    icon: Icon,
     label: &str,
     enabled: bool,
-    warning: bool,
+    waiting: bool,
 ) -> egui::Response {
-    let tint = match (*selected, warning) {
-        (true, true) => palette.warning_tint(),
-        (true, false) => palette.accent_tint(),
-        (false, _) => palette.off_tint(),
-    };
-    let tint = if enabled {
-        tint
-    } else {
-        palette.disabled(tint)
-    };
-    let response = button(
-        ui,
-        label,
-        tint,
-        Lead::Dot { filled: *selected },
-        enabled,
-        ButtonSpec::CHIP,
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(12.5),
+        Color32::PLACEHOLDER,
     );
+    let size = Vec2::new(galley.size().x + 40.0, ICON_BUTTON);
+    let mut response = clickable(ui, size, enabled, label);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *selected, label)
+    });
     if response.clicked() {
         *selected = !*selected;
+        response.mark_changed();
     }
+    let hover = hover_amount(ui, &response, enabled);
+    let on = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("on"), *selected, 0.15);
+    let (on_bg, on_text) = if waiting {
+        (p.warn_bg, p.amber)
+    } else {
+        (p.accent_bg, p.accent)
+    };
+    let fill = mix(mix(p.panel, p.surface, hover), on_bg, on);
+    let mut color = mix(p.muted, on_text, on);
+    if !enabled {
+        color = mix(color, p.panel, 0.4);
+    }
+    let rect = response.rect;
+    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
+    paint_icon(
+        ui.painter(),
+        icon,
+        Pos2::new(rect.left() + 17.0, rect.center().y),
+        color,
+    );
+    if !*selected {
+        // A slash marks "off" without relying on color alone.
+        let c = Pos2::new(rect.left() + 17.0, rect.center().y);
+        ui.painter().line_segment(
+            [c + Vec2::new(-6.5, -6.5), c + Vec2::new(6.5, 6.5)],
+            Stroke::new(4.0, fill),
+        );
+        ui.painter().line_segment(
+            [c + Vec2::new(-6.5, -6.5), c + Vec2::new(6.5, 6.5)],
+            Stroke::new(1.5, color),
+        );
+    }
+    ui.painter().galley(
+        Pos2::new(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
     response
 }
 
-fn action_button(
+fn session_button(
     ui: &mut egui::Ui,
-    palette: &Palette,
-    label: &str,
-    tint: Tint,
-    enabled: bool,
-    spec: ButtonSpec,
+    p: &Palette,
+    state: ConnectionState,
+    has_draft: bool,
 ) -> egui::Response {
-    let tint = if enabled {
-        tint
-    } else {
-        palette.disabled(palette.secondary_tint())
-    };
-    button(ui, label, tint, Lead::None, enabled, spec)
-}
-
-fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egui::Response {
-    let (label, tint, lead, hint) = match state {
+    let (label, fill, color, hint) = match state {
         ConnectionState::Disconnected => (
-            "Connect",
-            p.primary_tint(),
-            Lead::Dot { filled: false },
-            "Start a Skydive session",
+            if has_draft { "Ask" } else { "Start" },
+            p.primary,
+            p.on_primary,
+            "Share your screen and start a session",
         ),
-        ConnectionState::Connecting => (
-            "Cancel",
-            p.warning_tint(),
-            Lead::Spinner,
-            "Cancel the connection",
-        ),
+        ConnectionState::Connecting => ("Cancel", p.surface, p.text, "Cancel the connection"),
         ConnectionState::Connected => (
             "Stop",
-            p.danger_tint(),
-            Lead::Stop,
-            "Stop the session, release input and clear the overlay (Esc twice)",
+            p.error_bg,
+            p.red_text,
+            "Stop, release the keyboard and mouse, and clear drawings (Esc twice)",
         ),
-        ConnectionState::Demo => (
-            "Stop",
-            p.danger_tint(),
-            Lead::Stop,
-            "Stop the local overlay preview",
-        ),
+        ConnectionState::Demo => ("Stop", p.error_bg, p.red_text, "Stop the preview"),
     };
-    button(ui, label, tint, lead, true, ButtonSpec::ACTION).on_hover_text(hint)
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(14.0), color);
+    let response = clickable(ui, Vec2::new(82.0, CONTROL), true, label);
+    let hover = hover_amount(ui, &response, true);
+    let rect = response.rect;
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(12), mix(fill, color, hover * 0.14));
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, color);
+    response.on_hover_text(hint)
 }
 
-fn configure_visuals(ctx: &egui::Context, p: &Palette) {
+fn configure_style(ctx: &egui::Context, p: &Palette) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "adwaita-sans".to_owned(),
+        Arc::new(egui::FontData::from_static(brand::UI_FONT)),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "adwaita-sans".to_owned());
+    ctx.set_fonts(fonts);
+
     let mut visuals = if p.dark {
         egui::Visuals::dark()
     } else {
         egui::Visuals::light()
     };
     visuals.disabled_alpha = 1.0;
-    visuals.window_fill = p.panel;
+    visuals.window_fill = p.surface;
     visuals.window_stroke = Stroke::new(1.0, p.border);
     visuals.panel_fill = p.panel;
-    visuals.extreme_bg_color = p.input;
+    visuals.extreme_bg_color = p.panel;
     visuals.faint_bg_color = p.surface;
     visuals.widgets.noninteractive.bg_fill = p.surface;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
@@ -1368,21 +1673,20 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
         &mut visuals.widgets.hovered,
         &mut visuals.widgets.active,
     ] {
-        widget.bg_fill = p.surface;
+        widget.bg_fill = p.border;
         widget.weak_bg_fill = p.surface;
-        widget.bg_stroke = Stroke::new(1.0, p.border);
         widget.fg_stroke = Stroke::new(1.0, p.text);
         widget.corner_radius = CornerRadius::same(8);
     }
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, mix(p.border, p.accent, 0.5));
-    visuals.selection.bg_fill = mix(p.input, p.primary, 0.3);
-    visuals.selection.stroke = Stroke::new(1.5, p.primary);
+    visuals.selection.bg_fill = mix(p.panel, p.primary, 0.45);
+    visuals.selection.stroke = Stroke::new(1.5, p.accent);
+    visuals.text_cursor.stroke = Stroke::new(2.0, p.accent);
     ctx.set_visuals(visuals);
 }
 
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        egui::Rgba::from(self.palette.panel).to_array()
+        [0.0; 4]
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1406,282 +1710,42 @@ impl eframe::App for BarApp {
         {
             self.dispatch(action);
         }
-        if self.state.double_escape.armed_at(now) {
+        let armed = self.state.double_escape.armed_at(now);
+        if armed {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
 
-        // Square and opaque: the compositor owns rounding, borders and shadows.
         let panel_frame = Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0, p.border))
-            .inner_margin(Margin::symmetric(16, 12));
+            .corner_radius(CornerRadius::same(20))
+            .inner_margin(Margin {
+                left: 18,
+                right: 14,
+                top: 14,
+                bottom: 10,
+            });
         let chrome_height = panel_frame.total_margin().sum().y;
 
         let content_height = egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-
-                let header = ui.horizontal(|ui| {
-                    ui.set_min_height(ButtonSpec::ACTION.height);
-                    ui.add(
-                        egui::Image::new(&self.wordmark)
-                            .max_height(25.0)
-                            .alt_text("Freefall"),
-                    );
-                    ui.label(RichText::new(self.mode_badge()).size(11.5).color(p.muted));
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let close =
-                            button(ui, "×", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE);
-                        if close.on_hover_text("Close control bar").clicked() {
-                            self.dispatch(BarAction::Shutdown);
-                            ctx.send_viewport_cmd(ViewportCommand::Close);
-                        }
-
-                        let session = session_button(ui, &p, self.state.connection);
-                        // A double-click on Stop must not start a new session.
-                        let repeated_start = self.state.connection == ConnectionState::Disconnected
-                            && (session.double_clicked() || session.triple_clicked());
-                        if session.clicked()
-                            && !repeated_start
-                            && let Some(action) = self.state.session_action()
-                        {
-                            self.dispatch(action);
-                        }
-                        session.rect.left()
-                    })
-                    .inner
-                });
-                let mut drag_rect = header.response.rect;
-                drag_rect.max.x = header.inner - ui.spacing().item_spacing.x;
-                let drag_handle =
-                    ui.interact(drag_rect, ui.scope_id().with("drag_handle"), Sense::drag());
-                if drag_handle.drag_started() {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+                // Empty space moves the window. Widgets added later take priority.
+                let background = ui.interact(
+                    ui.max_rect(),
+                    ui.scope_id().with("drag_background"),
+                    Sense::drag(),
+                );
+                if background.drag_started() {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
-
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can_send = !self.state.prompt_draft.trim().is_empty();
-                        let send = action_button(
-                            ui,
-                            &p,
-                            "Send",
-                            p.primary_tint(),
-                            can_send,
-                            ButtonSpec::SEND,
-                        );
-                        let input = ui.add_sized(
-                            Vec2::new(ui.available_width(), ButtonSpec::SEND.height),
-                            TextEdit::singleline(&mut self.state.prompt_draft)
-                                .font(FontId::proportional(14.0))
-                                .hint_text(
-                                    RichText::new("Ask Skydive… (Enter to connect or send)")
-                                        .color(p.faint),
-                                )
-                                .margin(Margin::symmetric(10, 7)),
-                        );
-                        let enter_pressed =
-                            input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if (enter_pressed || send.clicked())
-                            && let Some(action) = self.state.submit_prompt()
-                        {
-                            self.dispatch(action);
-                            input.request_focus();
-                        }
-                    });
-                });
-
-                let session_running = self.state.is_active();
-                let wake_cfg = self.state.base_opts.wake_config();
-                let wake_hint = format!(
-                    "Listen locally for “{}” to start and “{}” to stop (default configurable in session.json)",
-                    wake_cfg.primary_start_phrase(),
-                    wake_cfg.primary_stop_phrase()
-                );
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                    toggle_chip(ui, &p, &mut self.state.mic, "Mic", !session_running, false)
-                        .on_hover_text("Stream microphone (applies on next Connect)");
-
-                    let mut wake_selected = self.state.wake_word;
-                    let wake_btn = toggle_chip(
-                        ui,
-                        &p,
-                        &mut wake_selected,
-                        "Wake",
-                        true,
-                        self.state.wake_word && !self.state.wake_ready,
-                    )
-                    .on_hover_text(&wake_hint);
-                    if wake_btn.clicked() {
-                        let action = self.state.toggle_wake_word(wake_selected);
-                        self.dispatch(action);
-                    }
-
-                    let overlay_supported = self.state.base_opts.mode != Mode::Android;
-                    let actions = self.state.base_opts.has_local_actions() && self.state.overlay;
-                    let overlay_btn = toggle_chip(
-                        ui,
-                        &p,
-                        &mut self.state.overlay,
-                        if actions { "Overlay + @ff" } else { "Overlay" },
-                        !session_running && overlay_supported,
-                        false,
-                    )
-                    .on_hover_text(if actions {
-                        "Click-through desktop ink overlay and configured @ff actions"
-                    } else {
-                        "Click-through desktop ink overlay"
-                    });
-                    if overlay_btn.clicked() {
-                        self.dispatch(BarAction::UpdatePrefs {
-                            overlay: self.state.overlay,
-                            hyprland_bindings: self.state.hyprland_bindings,
-                        });
-                    }
-
-                    if self.state.base_opts.mode == Mode::Linux
-                        && crate::backend::capture::current_compositor()
-                            == crate::backend::capture::Compositor::Hyprland
-                    {
-                        let shortcuts_btn = toggle_chip(
-                            ui,
-                            &p,
-                            &mut self.state.hyprland_bindings,
-                            "Shortcuts",
-                            !session_running,
-                            false,
-                        )
-                        .on_hover_text(
-                            "Share described Hyprland Super shortcuts in session context (applies on next Connect)",
-                        );
-                        if shortcuts_btn.clicked() {
-                            self.dispatch(BarAction::UpdatePrefs {
-                                overlay: self.state.overlay,
-                                hyprland_bindings: self.state.hyprland_bindings,
-                            });
-                        }
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let clear = action_button(
-                            ui,
-                            &p,
-                            "Clear overlay",
-                            p.secondary_tint(),
-                            true,
-                            ButtonSpec::CHIP,
-                        );
-                        if clear.clicked() {
-                            self.dispatch(BarAction::ClearOverlay);
-                        }
-
-                        let test = action_button(
-                            ui,
-                            &p,
-                            "Test overlay",
-                            p.accent_tint(),
-                            self.state.overlay,
-                            ButtonSpec::CHIP,
-                        );
-                        if test
-                            .on_hover_text("Draw a local sample click-through ink box & label")
-                            .clicked()
-                        {
-                            self.dispatch(BarAction::TestOverlay {
-                                overlay: self.state.overlay,
-                            });
-                        }
-                    });
-                });
-
-                let (line, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                ui.painter().rect_filled(line, 0.0, p.border);
-
-                ui.horizontal(|ui| {
-                    let count = self.state.logs.len();
-                    let drawer = button(
-                        ui,
-                        &format!("Log ({count})"),
-                        p.ghost_tint(),
-                        Lead::Chevron {
-                            open: self.state.log_open,
-                        },
-                        true,
-                        ButtonSpec::GHOST,
-                    );
-                    if drawer.clicked() {
-                        self.state.log_open = !self.state.log_open;
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let stop_hint = if self.state.wake_word {
-                            format!("Esc Esc or “{}”", wake_cfg.primary_stop_phrase())
-                        } else {
-                            "Esc Esc stops".to_owned()
-                        };
-                        ui.label(RichText::new(stop_hint).size(11.0).color(p.faint));
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let status_color = match self.state.status_tone {
-                                Tone::Info => p.muted,
-                                Tone::Warning => p.amber,
-                                Tone::Error => p.red_text,
-                            };
-                            let status_text = if self.state.double_escape.armed_at(now) {
-                                RichText::new("Press Esc again for emergency stop!")
-                                    .size(12.0)
-                                    .color(p.amber)
-                            } else {
-                                RichText::new(&self.state.status_line)
-                                    .size(12.0)
-                                    .color(status_color)
-                            };
-                            ui.add(egui::Label::new(status_text).truncate());
-                        });
-                    });
-                });
-
+                self.prompt_row(ui);
+                self.message(ui, armed);
                 if self.state.log_open {
-                    Frame::new()
-                        .fill(p.log_bg)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            ScrollArea::vertical()
-                                .max_height(LOG_HEIGHT)
-                                .auto_shrink([false, false])
-                                .stick_to_bottom(true)
-                                .show(ui, |ui| {
-                                    if self.state.logs.is_empty() {
-                                        ui.label(
-                                            RichText::new("No Skydive replies or events yet.")
-                                                .size(12.0)
-                                                .color(p.muted),
-                                        );
-                                    }
-                                    for entry in &self.state.logs {
-                                        let color = match entry.kind {
-                                            LogKind::Reply => p.accent,
-                                            LogKind::User => p.text,
-                                            LogKind::Status => p.muted,
-                                            LogKind::Warning => p.amber,
-                                            LogKind::Error => p.red_text,
-                                        };
-                                        ui.label(
-                                            RichText::new(&entry.text).size(12.0).color(color),
-                                        );
-                                    }
-                                });
-                        });
+                    self.activity(ui);
                 }
-
+                self.controls_row(ui);
                 ui.min_rect().height()
             })
             .inner;
@@ -1694,12 +1758,8 @@ impl eframe::App for BarApp {
     }
 }
 
-fn load_wordmark(theme: BarTheme) -> Result<egui::ColorImage> {
-    let png = match theme {
-        BarTheme::Light => brand::WORDMARK,
-        BarTheme::Dark => brand::WORDMARK_DARK,
-    };
-    let image = image::load_from_memory(png)?.into_rgba8();
+fn load_mark() -> Result<egui::ColorImage> {
+    let image = image::load_from_memory(brand::ICON)?.into_rgba8();
     Ok(egui::ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
         &image,
@@ -1708,7 +1768,7 @@ fn load_wordmark(theme: BarTheme) -> Result<egui::ColorImage> {
 
 pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let icon = eframe::icon_data::from_png_bytes(brand::ICON)?;
-    let wordmark = load_wordmark(opts.bar_theme)?;
+    let mark = load_mark()?;
     let trace = Trace::open(opts.trace.as_deref())?;
     let (action_tx, action_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -1734,6 +1794,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
             .with_max_inner_size(initial_size)
             .with_decorations(false)
             .with_resizable(false)
+            .with_transparent(true)
             .with_always_on_top(),
         ..Default::default()
     };
@@ -1744,14 +1805,14 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         "freefall",
         native_options,
         Box::new(move |cc| {
-            configure_visuals(&cc.egui_ctx, &palette);
-            let wordmark = cc.egui_ctx.load_texture(
-                "freefall-wordmark",
-                wordmark,
+            configure_style(&cc.egui_ctx, &palette);
+            let mark = cc.egui_ctx.load_texture(
+                "freefall-mark",
+                mark,
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
             Ok(Box::new(BarApp::new(
-                opts, wordmark, action_tx, event_rx, repaint,
+                opts, mark, action_tx, event_rx, repaint,
             )))
         }),
     );
@@ -1770,18 +1831,16 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn wordmark_background_blends_into_both_panels() -> Result<()> {
-        for theme in [BarTheme::Light, BarTheme::Dark] {
-            let logo = load_wordmark(theme)?;
-            assert_eq!(logo[(0, 0)], Color32::TRANSPARENT);
-            assert!(logo.pixels().iter().any(|p| p.a() == 255));
-            assert!(
-                logo.pixels()
-                    .iter()
-                    .all(|p| p.a() != 0 || *p == Color32::TRANSPARENT)
-            );
-        }
-        Ok(())
+    fn headline_hides_routine_states_and_surfaces_problems() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+        assert!(state.headline().is_none());
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        assert!(state.headline().is_none());
+        state.apply_event(SessionEvent::Log("Backend error: no input".into()));
+        assert!(matches!(
+            state.headline(),
+            Some(("Backend error: no input", Tone::Error))
+        ));
     }
 
     #[test]

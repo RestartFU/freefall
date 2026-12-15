@@ -68,11 +68,11 @@ nix run . -- --mode linux --bar
 freefall.exe --mode windows --bar
 ```
 
-- **Test overlay** works offline before connecting.
-- **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
-- **Wake** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
+- **Test drawing** works offline before connecting.
+- **Start** (or typing a request and pressing Enter) starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
+- **Wake word** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
 - Pressing `Esc` twice while the bar is focused immediately stops the session, releases any held input, and clears the overlay.
-- Uses a light theme by default; pass `--bar-theme dark` for dark mode.
+- Uses a dark theme by default; pass `--bar-theme light` for light mode.
 
 ### 3. Run from the terminal with voice and text (`--mic --interactive`)
 

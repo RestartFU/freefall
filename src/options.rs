@@ -129,8 +129,8 @@ pub enum Transport {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum BarTheme {
-    #[default]
     Light,
+    #[default]
     Dark,
 }
 
@@ -157,7 +157,7 @@ pub struct Options {
     #[arg(long)]
     pub bar: bool,
     /// Color scheme for --bar.
-    #[arg(long, value_enum, default_value = "light", requires = "bar")]
+    #[arg(long, value_enum, default_value = "dark", requires = "bar")]
     pub bar_theme: BarTheme,
     /// WebRTC peer. Defaults to Rust or Chrome with --ui.
     #[arg(long, value_enum)]

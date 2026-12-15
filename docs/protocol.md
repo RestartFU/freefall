@@ -63,7 +63,7 @@ When the client advertises drawing, `session.created` has returned `style_profil
 ]
 ```
 
-`computer.text` types into the focused app. `computer.ink` with `tool: "text1"` draws a label at an image-pixel position. The renderer uses Pango for shaping and wrapping and Cairo for a transparent surface. The Wayland window is click-through. The sandbox composites the same ink onto the next frame. Eraser strokes clear pixels in that layer only. `annotations.clear`, the terminal's `/clear` and the browser's **Clear Overlay** remove all ink. Disconnect also clears the status and releases held input.
+`computer.text` types into the focused app. `computer.ink` with `tool: "text1"` draws a label at an image-pixel position. The renderer uses Pango for shaping and wrapping and Cairo for a transparent surface. The Wayland window is click-through. The sandbox composites the same ink onto the next frame. Eraser strokes clear pixels in that layer and remove any label they touch. `annotations.clear`, the terminal's `/clear` and the browser's **Clear Overlay** remove all ink. Disconnect also clears the status and releases held input.
 
 ## Command delivery
 

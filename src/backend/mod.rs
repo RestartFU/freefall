@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::time::sleep;
 
 use crate::{
@@ -245,12 +245,7 @@ impl Backend {
                         Err(e) => (format!("{e:#}"), "orange"),
                     };
                     if let Some(renderer) = &self.renderer {
-                        renderer
-                            .apply(&json!({
-                                "type":"annotations.label", "drawing_id":"freefall-action",
-                                "x":36, "y":94, "size":28, "color":color, "text":text
-                            }))
-                            .await?;
+                        renderer.notice(&text, color).await?;
                     }
                     return result.map(|_| ());
                 }
@@ -325,6 +320,7 @@ impl Backend {
 mod tests {
     use super::*;
     use clap::Parser;
+    use serde_json::json;
 
     #[tokio::test]
     async fn manual_sandbox_starts_neutral_and_discards_previous_session_content() -> Result<()> {

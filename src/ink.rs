@@ -385,7 +385,7 @@ pub fn is_drawing(kind: &str) -> bool {
             | "pen7"
     ) || matches!(
         kind,
-        "annotation.text" | "annotations.text" | "drawing.text"
+        "annotation.text" | "annotations.text" | "drawing.text" | "annotations.expire"
     )
 }
 
@@ -420,6 +420,7 @@ impl Ink {
                 self.positions.clear();
                 self.shapes.clear();
             }
+            "expire" => self.shapes.retain(|s| s["notice"] != cmd["notice"]),
             "ink" => self.draw_ink(cmd, cmd["tool"].as_str().unwrap_or("pen"))?,
             "pen" | "pen2" | "pen3" | "pen4" | "pen5" | "pen6" | "pen7" | "eraser" => {
                 self.draw_ink(cmd, short)?
@@ -484,9 +485,52 @@ impl Ink {
                 paint.blend_mode = BlendMode::Clear;
             }
             stroke_path(surface, &path, size as f32, &paint, Transform::identity());
+            if tool == "eraser" {
+                self.erase_labels(&path, size as f32)?;
+            }
         }
         self.positions
             .insert(tool.to_owned(), *path.last().unwrap());
+        Ok(())
+    }
+
+    /// Removes whole labels the eraser touches. They are replayed on every redraw, so
+    /// clearing pixels in the ink layer cannot hide them.
+    fn erase_labels(&mut self, path: &[Point], size: f32) -> Result<()> {
+        let is_label = |cmd: &Value| {
+            let kind = cmd["type"].as_str().unwrap_or_default();
+            matches!(
+                kind.rsplit('.').next().unwrap_or_default(),
+                "label" | "text" | "text1"
+            )
+        };
+        if !self.shapes.iter().any(is_label) {
+            return Ok(());
+        }
+        let layer = || {
+            Pixmap::new(self.width as u32, self.height as u32)
+                .context("Failed to allocate eraser surface")
+        };
+        let mut erased = layer()?;
+        let paint = Color(1.0, 1.0, 1.0, 1.0).paint();
+        stroke_path(&mut erased, path, size, &paint, Transform::identity());
+        let mut kept = Vec::with_capacity(self.shapes.len());
+        for cmd in &self.shapes {
+            let mut touched = false;
+            if is_label(cmd) {
+                let mut label = layer()?;
+                self.draw_shape(&mut label, Transform::identity(), cmd)?;
+                touched = label
+                    .pixels()
+                    .iter()
+                    .zip(erased.pixels())
+                    .any(|(a, b)| a.alpha() > 0 && b.alpha() > 0);
+            }
+            if !touched {
+                kept.push(cmd.clone());
+            }
+        }
+        self.shapes = kept;
         Ok(())
     }
 
@@ -843,6 +887,32 @@ mod tests {
         ink.apply(&outline())?;
         ink.apply(&json!({"type":"annotations.clear"}))?;
         assert!(ink.surface.is_none() && ink.positions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn notices_expire_and_labels_can_be_erased() -> Result<()> {
+        let mut ink = Ink::new(640, 480);
+        let notice = |n: u64| {
+            json!({"type":"annotations.label","drawing_id":"freefall-action","notice":n,
+                "x":36,"y":94,"size":28,"color":"cyan","text":"Saved"})
+        };
+        let visible = |ink: &Ink| -> Result<bool> { Ok(pixels(ink)?.iter().any(|&p| p != 0)) };
+        ink.apply(&notice(1))?;
+        ink.apply(&notice(2))?;
+        // An older timer must not remove the notice that replaced it.
+        ink.apply(&json!({"type":"annotations.expire","notice":1}))?;
+        assert!(visible(&ink)?);
+        ink.apply(&json!({"type":"annotations.expire","notice":2}))?;
+        assert!(!visible(&ink)?);
+
+        ink.apply(&notice(3))?;
+        ink.apply(&json!({"type":"computer.ink","tool":"eraser","size":20,"points":["400,400","500,400"]}))?;
+        assert!(visible(&ink)?);
+        ink.apply(
+            &json!({"type":"computer.ink","tool":"eraser","size":20,"points":["20,108","90,108"]}),
+        )?;
+        assert!(!visible(&ink)?);
         Ok(())
     }
 

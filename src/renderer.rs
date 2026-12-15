@@ -15,10 +15,18 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{ink::Tone, overlay::OutputTarget, protocol::Screen, sandbox::Sandbox};
+use crate::{
+    ink::{Tone, is_drawing},
+    overlay::OutputTarget,
+    protocol::Screen,
+    sandbox::Sandbox,
+};
 
-/// Long enough to read, and for Skydive to see in the next frames.
-const NOTICE_DURATION: Duration = Duration::from_secs(5);
+/// Drawings on the desktop go away by themselves. Longer text stays a little longer.
+fn lifetime(cmd: &Value) -> Duration {
+    let chars = cmd["text"].as_str().map_or(0, |t| t.chars().count()) as u64;
+    Duration::from_millis((5_000 + 60 * chars).min(12_000))
+}
 
 pub(crate) enum Request {
     Apply(Value, oneshot::Sender<Result<u8>>),
@@ -28,7 +36,11 @@ pub(crate) enum Request {
 }
 
 #[derive(Clone)]
-pub struct Renderer(mpsc::Sender<Request>);
+pub struct Renderer {
+    requests: mpsc::Sender<Request>,
+    /// The sandbox keeps its ink, since the model works on that picture.
+    fades: bool,
+}
 
 impl Renderer {
     pub fn sandbox(demo: bool) -> Result<Self> {
@@ -56,7 +68,10 @@ impl Renderer {
                     }
                 }
             })?;
-        Ok(Self(send))
+        Ok(Self {
+            requests: send,
+            fades: false,
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -83,7 +98,10 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("Overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(Self {
+            requests: send,
+            fades: true,
+        })
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -115,7 +133,10 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("GNOME overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(Self {
+            requests: send,
+            fades: true,
+        })
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -151,7 +172,10 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("Windows overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(Self {
+            requests: send,
+            fades: true,
+        })
     }
 
     #[cfg(not(windows))]
@@ -169,7 +193,7 @@ impl Renderer {
     ) -> Result<T> {
         timeout(Duration::from_secs(3), async {
             let (reply, wait) = oneshot::channel();
-            if self.0.send(message(reply)).await.is_err() {
+            if self.requests.send(message(reply)).await.is_err() {
                 bail!("Renderer unavailable");
             }
             wait.await.context("Renderer closed")?
@@ -179,30 +203,41 @@ impl Renderer {
     }
 
     pub async fn apply(&self, cmd: &Value) -> Result<u8> {
-        self.request(|reply| Request::Apply(cmd.clone(), reply))
-            .await
-    }
-
-    /// Shows a short local message near the top left that goes away by itself.
-    pub async fn notice(&self, text: &str, color: &str) -> Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
+        let kind = cmd["type"].as_str().unwrap_or_default();
+        if !self.fades || !is_drawing(kind) || kind.ends_with("clear") {
+            return self
+                .request(|reply| Request::Apply(cmd.clone(), reply))
+                .await;
+        }
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        self.apply(&json!({
-            "type":"annotations.label", "drawing_id":"freefall-action", "notice":id,
-            "x":36, "y":94, "size":28, "color":color, "text":text
-        }))
-        .await?;
+        let mut tagged = cmd.clone();
+        tagged["expires"] = json!(id);
+        let result = self.request(|reply| Request::Apply(tagged, reply)).await?;
         // A weak handle lets the overlay close as soon as its session ends.
-        let renderer = self.0.downgrade();
+        let requests = self.requests.downgrade();
+        let lifetime = lifetime(cmd);
         tokio::spawn(async move {
-            tokio::time::sleep(NOTICE_DURATION).await;
-            if let Some(sender) = renderer.upgrade() {
-                let _ = Self(sender)
-                    .apply(&json!({"type":"annotations.expire", "notice":id}))
-                    .await;
+            tokio::time::sleep(lifetime).await;
+            if let Some(requests) = requests.upgrade() {
+                let (reply, wait) = oneshot::channel();
+                let expire = json!({"type":"annotations.expire", "expires":id});
+                if requests.send(Request::Apply(expire, reply)).await.is_ok() {
+                    let _ = wait.await;
+                }
             }
         });
-        Ok(())
+        Ok(result)
+    }
+
+    /// Shows a short local message near the top left.
+    pub async fn notice(&self, text: &str, color: &str) -> Result<()> {
+        self.apply(&json!({
+            "type":"annotations.label", "drawing_id":"freefall-action",
+            "x":36, "y":94, "size":28, "color":color, "text":text
+        }))
+        .await
+        .map(|_| ())
     }
 
     pub async fn status(&self, text: &str, tone: Tone) -> Result<()> {

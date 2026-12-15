@@ -349,10 +349,22 @@ pub enum Tone {
     Error,
 }
 
+struct Reply {
+    at: Point,
+    text: String,
+    size: f64,
+    color: Color,
+    expires: Value,
+}
+
 pub struct Ink {
     width: i32,
     height: i32,
     surface: Option<Pixmap>,
+    /// Expiry of the latest stroke. The stroke layer goes away as a whole.
+    surface_expires: Value,
+    /// Replies stay separate from strokes, so each one can go away by itself.
+    replies: Vec<Reply>,
     positions: HashMap<String, Point>,
     shapes: Vec<Value>,
     status: Option<(String, Tone)>,
@@ -395,6 +407,8 @@ impl Ink {
             width: width as i32,
             height: height as i32,
             surface: None,
+            surface_expires: Value::Null,
+            replies: vec![],
             positions: HashMap::new(),
             shapes: vec![],
             status: None,
@@ -417,10 +431,19 @@ impl Ink {
         match short {
             "clear" => {
                 self.surface = None;
+                self.replies.clear();
                 self.positions.clear();
                 self.shapes.clear();
             }
-            "expire" => self.shapes.retain(|s| s["notice"] != cmd["notice"]),
+            // Pen positions stay, since later relative points may refer to them.
+            "expire" => {
+                let id = &cmd["expires"];
+                self.shapes.retain(|s| s["expires"] != *id);
+                self.replies.retain(|r| r.expires != *id);
+                if self.surface_expires == *id {
+                    self.surface = None;
+                }
+            }
             "ink" => self.draw_ink(cmd, cmd["tool"].as_str().unwrap_or("pen"))?,
             "pen" | "pen2" | "pen3" | "pen4" | "pen5" | "pen6" | "pen7" | "eraser" => {
                 self.draw_ink(cmd, short)?
@@ -460,26 +483,30 @@ impl Ink {
         );
         let path = points(&cmd["points"], self.positions.get(tool).copied())?;
         let color = Color::parse(cmd["color"].as_str().unwrap_or("primary"));
-        if self.surface.is_none() {
-            self.surface = Some(
-                Pixmap::new(self.width as u32, self.height as u32)
-                    .context("Failed to allocate ink surface")?,
-            );
-        }
-        let surface = self.surface.as_mut().unwrap();
         if tool == "text1" {
-            let text = cmd["text"].as_str().context("Missing ink text")?;
-            draw_label(
-                surface,
-                Transform::identity(),
-                self.width,
-                self.height,
-                path[0],
-                text,
+            let reply = Reply {
+                at: path[0],
+                text: cmd["text"].as_str().context("Missing ink text")?.to_owned(),
                 size,
                 color,
-            )?;
+                expires: cmd["expires"].clone(),
+            };
+            // Validate before storing, as with shapes.
+            let mut scratch = Pixmap::new(1, 1).context("Failed to allocate scratch surface")?;
+            self.draw_reply(&mut scratch, Transform::identity(), &reply)?;
+            if self.replies.len() >= 200 {
+                self.replies.remove(0);
+            }
+            self.replies.push(reply);
         } else {
+            if self.surface.is_none() {
+                self.surface = Some(
+                    Pixmap::new(self.width as u32, self.height as u32)
+                        .context("Failed to allocate ink surface")?,
+                );
+            }
+            let surface = self.surface.as_mut().unwrap();
+            self.surface_expires = cmd["expires"].clone();
             let mut paint = color.paint();
             if tool == "eraser" {
                 paint.blend_mode = BlendMode::Clear;
@@ -504,7 +531,7 @@ impl Ink {
                 "label" | "text" | "text1"
             )
         };
-        if !self.shapes.iter().any(is_label) {
+        if self.replies.is_empty() && !self.shapes.iter().any(is_label) {
             return Ok(());
         }
         let layer = || {
@@ -514,24 +541,48 @@ impl Ink {
         let mut erased = layer()?;
         let paint = Color(1.0, 1.0, 1.0, 1.0).paint();
         stroke_path(&mut erased, path, size, &paint, Transform::identity());
+        let hit = |label: &Pixmap| {
+            label
+                .pixels()
+                .iter()
+                .zip(erased.pixels())
+                .any(|(a, b)| a.alpha() > 0 && b.alpha() > 0)
+        };
+        let mut touched_replies = Vec::with_capacity(self.replies.len());
+        for reply in &self.replies {
+            let mut label = layer()?;
+            self.draw_reply(&mut label, Transform::identity(), reply)?;
+            touched_replies.push(hit(&label));
+        }
         let mut kept = Vec::with_capacity(self.shapes.len());
         for cmd in &self.shapes {
             let mut touched = false;
             if is_label(cmd) {
                 let mut label = layer()?;
                 self.draw_shape(&mut label, Transform::identity(), cmd)?;
-                touched = label
-                    .pixels()
-                    .iter()
-                    .zip(erased.pixels())
-                    .any(|(a, b)| a.alpha() > 0 && b.alpha() > 0);
+                touched = hit(&label);
             }
             if !touched {
                 kept.push(cmd.clone());
             }
         }
         self.shapes = kept;
+        let mut touched = touched_replies.into_iter();
+        self.replies.retain(|_| !touched.next().unwrap_or_default());
         Ok(())
+    }
+
+    fn draw_reply(&self, pixmap: &mut Pixmap, transform: Transform, reply: &Reply) -> Result<()> {
+        draw_label(
+            pixmap,
+            transform,
+            self.width,
+            self.height,
+            reply.at,
+            &reply.text,
+            reply.size,
+            reply.color,
+        )
     }
 
     pub fn paint(&self, pixmap: &mut Pixmap, width: i32, height: i32) -> Result<()> {
@@ -548,6 +599,9 @@ impl Ink {
                 quality: FilterQuality::Bilinear,
             };
             pixmap.draw_pixmap(0, 0, ink.as_ref(), &paint, scale, None);
+        }
+        for reply in &self.replies {
+            self.draw_reply(pixmap, scale, reply)?;
         }
         if let Some((text, tone)) = &self.status {
             let mut block = TextBlock::new(text, 20.0, width - 64)?;
@@ -894,16 +948,16 @@ mod tests {
     fn notices_expire_and_labels_can_be_erased() -> Result<()> {
         let mut ink = Ink::new(640, 480);
         let notice = |n: u64| {
-            json!({"type":"annotations.label","drawing_id":"freefall-action","notice":n,
+            json!({"type":"annotations.label","drawing_id":"freefall-action","expires":n,
                 "x":36,"y":94,"size":28,"color":"cyan","text":"Saved"})
         };
         let visible = |ink: &Ink| -> Result<bool> { Ok(pixels(ink)?.iter().any(|&p| p != 0)) };
         ink.apply(&notice(1))?;
         ink.apply(&notice(2))?;
         // An older timer must not remove the notice that replaced it.
-        ink.apply(&json!({"type":"annotations.expire","notice":1}))?;
+        ink.apply(&json!({"type":"annotations.expire","expires":1}))?;
         assert!(visible(&ink)?);
-        ink.apply(&json!({"type":"annotations.expire","notice":2}))?;
+        ink.apply(&json!({"type":"annotations.expire","expires":2}))?;
         assert!(!visible(&ink)?);
 
         ink.apply(&notice(3))?;
@@ -913,6 +967,27 @@ mod tests {
             &json!({"type":"computer.ink","tool":"eraser","size":20,"points":["20,108","90,108"]}),
         )?;
         assert!(!visible(&ink)?);
+        Ok(())
+    }
+
+    #[test]
+    fn replies_and_strokes_expire_separately() -> Result<()> {
+        let mut ink = Ink::new(640, 480);
+        let mut stroke = outline();
+        stroke["expires"] = json!(1);
+        ink.apply(&stroke)?;
+        let only_stroke = pixels(&ink)?;
+        ink.apply(
+            &json!({"type":"computer.ink","tool":"text1","size":26,"expires":2,
+            "points":["20,20"],"text":"Yellow"}),
+        )?;
+        assert_ne!(pixels(&ink)?, only_stroke);
+        ink.apply(&json!({"type":"annotations.expire","expires":2}))?;
+        assert_eq!(pixels(&ink)?, only_stroke);
+        ink.apply(&json!({"type":"annotations.expire","expires":1}))?;
+        assert!(pixels(&ink)?.iter().all(|&p| p == 0));
+        // A relative point still continues from the expired stroke.
+        ink.apply(&json!({"type":"computer.ink","tool":"pen","points":["+5,+2"]}))?;
         Ok(())
     }
 

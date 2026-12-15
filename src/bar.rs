@@ -1630,6 +1630,16 @@ fn hover_amount(ui: &egui::Ui, response: &egui::Response, enabled: bool) -> f32 
     )
 }
 
+/// Empty space moves the window. Sensing clicks too makes egui wait for real movement:
+/// with drags alone, pressing a button started a window move that swallowed the click.
+fn window_drag(ui: &mut egui::Ui) -> egui::Response {
+    ui.interact(
+        ui.max_rect(),
+        ui.scope_id().with("drag_background"),
+        Sense::click_and_drag(),
+    )
+}
+
 fn clickable(ui: &mut egui::Ui, size: Vec2, enabled: bool, label: &str) -> egui::Response {
     let sense = if enabled {
         Sense::click()
@@ -1890,13 +1900,7 @@ impl eframe::App for BarApp {
             .frame(panel_frame)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
-                // Empty space moves the window. Widgets added later take priority.
-                let background = ui.interact(
-                    ui.max_rect(),
-                    ui.scope_id().with("drag_background"),
-                    Sense::drag(),
-                );
-                if background.drag_started() {
+                if window_drag(ui).drag_started() {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
                 self.prompt_row(ui);
@@ -2211,5 +2215,40 @@ mod tests {
         assert!(state.wake_word);
         assert!(state.status_line.contains("Starting wake-word"));
         Ok(())
+    }
+
+    #[test]
+    fn pressing_a_button_does_not_move_the_window() {
+        let ctx = egui::Context::default();
+        let at = egui::pos2(30.0, 20.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (mut moved, mut clicked) = (false, false);
+        for events in [
+            vec![],
+            vec![egui::Event::PointerMoved(at)],
+            vec![button(true)],
+            vec![],
+            vec![button(false)],
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(400.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                moved |= window_drag(ui).drag_started();
+                clicked |= clickable(ui, Vec2::new(100.0, 60.0), true, "Test").clicked();
+            });
+        }
+        assert!(!moved, "the press started a window move");
+        assert!(clicked);
     }
 }

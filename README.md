@@ -204,6 +204,16 @@ Pass `--context 'Keep answers brief.'` for extra instructions, `--prompt '...'` 
 }
 ```
 
+### Instructions for every session
+
+Skydive keeps nothing between sessions, so Freefall stores your standing instructions in `$XDG_CONFIG_HOME/freefall/instructions.md` (`%APPDATA%\freefall\instructions.md` on Windows), one per line, and adds them to every new desktop session.
+
+- **Say or type it:** “remember to open links in Firefox” or “forget the Firefox instruction”. Freefall shows a confirmation on screen.
+- **Edit it:** use the bookmark button on `--bar`, or any text editor. The file is read again on each connection.
+- **Skip it:** pass `--no-instructions` for one run.
+
+The file is limited to 8 KB and is sent to the service with each session, so keep secrets out of it. It is separate from `context` in `session.json`, and both apply.
+
 ### Hands-free wake word (`--wake-word` and **Wake** toggle)
 
 Freefall includes an optional pure-Rust offline keyword spotter (streaming Zipformer KWS via `tract-onnx`, no external C++ runtime) so you can start and stop live voice sessions completely hands-free:

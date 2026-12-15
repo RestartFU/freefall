@@ -33,7 +33,20 @@ impl Screen {
                 eprintln!("[BINDINGS] Could not read Hyprland shortcuts: {e:#}");
                 String::new()
             });
-        self.session_with_bindings(opts, &bindings)
+        let mut session = self.session_with_bindings(opts, &bindings);
+        if let Some(path) = opts.instructions_path() {
+            // Read on every connection, so edits and new memories apply right away.
+            let saved = crate::memory::load(&path).unwrap_or_else(|e| {
+                eprintln!("[INSTRUCTIONS] {e:#}");
+                String::new()
+            });
+            if let Some(context) = session["context"].as_str() {
+                let mut context = context.to_owned();
+                crate::memory::describe(&saved, &mut context);
+                session["context"] = context.into();
+            }
+        }
+        session
     }
 
     pub fn session(self, opts: &Options) -> Value {

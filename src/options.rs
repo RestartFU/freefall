@@ -213,6 +213,9 @@ pub struct Options {
     /// Extra session instructions, separate from the initial user message.
     #[arg(long, value_name = "TEXT")]
     pub context: Option<String>,
+    /// Ignore saved instructions for this run, and do not let Skydive change them.
+    #[arg(long)]
+    pub no_instructions: bool,
     /// Show the session instructions locally without signaling or sending input.
     #[arg(long, conflicts_with_all = ["login", "probe", "demo"])]
     pub print_context: bool,
@@ -258,6 +261,13 @@ pub struct Options {
 }
 
 impl Options {
+    /// Location of the user's saved instructions, when they apply to this run.
+    pub(crate) fn instructions_path(&self) -> Option<PathBuf> {
+        (self.mode.is_desktop() && !self.no_instructions)
+            .then(crate::memory::path)
+            .flatten()
+    }
+
     pub(crate) fn has_local_actions(&self) -> bool {
         self.mode.is_desktop() && !self.actions.is_empty()
     }
@@ -519,7 +529,7 @@ impl Options {
     }
 }
 
-fn default_config_dir() -> Option<PathBuf> {
+pub(crate) fn default_config_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         env::var_os("APPDATA")

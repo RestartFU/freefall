@@ -17,6 +17,7 @@ use crate::{
     backend::{Backend, Capture},
     demo,
     ink::Tone,
+    memory,
     options::{Options, Transport},
     protocol::{self, Screen, Trace},
     readback::Readback,
@@ -42,8 +43,13 @@ pub enum ControlCommand {
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
     State(ConnectionState),
-    Status { text: String, tone: Tone },
+    Status {
+        text: String,
+        tone: Tone,
+    },
     Reply(String),
+    /// Skydive changed the saved instructions.
+    InstructionsChanged(String),
     Log(String),
     Cleared,
 }
@@ -344,6 +350,18 @@ impl Session<'_> {
                                 self.send(json!({"kind":"failed","message":message}))
                                     .await?;
                             }
+                        } else if kind == "computer.text"
+                            && self.opts.instructions_path().is_some()
+                            && let Some(request) = cmd["text"].as_str().and_then(memory::request)
+                        {
+                            let text = match request {
+                                memory::Request::Remember(text) => {
+                                    format!("Saved for every session: {text}")
+                                }
+                                memory::Request::Forget(text) => format!("Forgotten: {text}"),
+                            };
+                            println!("[INSTRUCTIONS] {text}");
+                            self.notify(SessionEvent::InstructionsChanged(text));
                         } else if kind == "computer.ink" && cmd["tool"] == "text1" {
                             let text = cmd["text"].as_str().unwrap_or_default();
                             if self.opts.transport() == Transport::Rust {

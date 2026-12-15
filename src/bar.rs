@@ -20,6 +20,7 @@ use crate::{
     backend::Backend,
     brand, demo,
     ink::Tone,
+    memory,
     options::{BarTheme, Mode, Options},
     protocol::{Screen, Trace},
     renderer::Renderer,
@@ -142,6 +143,8 @@ pub struct BarState {
     pub log_open: bool,
     pub logs: VecDeque<LogEntry>,
     pub double_escape: DoubleEscape,
+    /// Increases when Skydive changes the saved instructions.
+    pub instructions_revision: u64,
 }
 
 impl BarState {
@@ -170,6 +173,7 @@ impl BarState {
             log_open: false,
             logs: VecDeque::new(),
             double_escape: DoubleEscape::new(),
+            instructions_revision: 0,
         }
     }
 
@@ -354,6 +358,12 @@ impl BarState {
                 self.status_line = text.clone();
                 self.status_tone = Tone::Info;
                 self.push_log(LogKind::Reply, text);
+            }
+            SessionEvent::InstructionsChanged(text) => {
+                self.instructions_revision += 1;
+                self.status_line = text.clone();
+                self.status_tone = Tone::Info;
+                self.push_log(LogKind::Status, text);
             }
             SessionEvent::Log(line) => {
                 let kind = if line.contains("error") || line.contains("failed") {
@@ -912,6 +922,46 @@ struct BarApp {
     requested_height: f32,
     live_since: Option<Instant>,
     focused_once: bool,
+    instructions: InstructionsEditor,
+}
+
+/// Editor for the instructions applied to every session.
+#[derive(Default)]
+struct InstructionsEditor {
+    open: bool,
+    loaded: String,
+    draft: String,
+    revision: u64,
+    /// Outcome of the last load or save, and whether it was a problem.
+    notice: Option<(String, bool)>,
+}
+
+impl InstructionsEditor {
+    fn changed(&self) -> bool {
+        self.draft.trim() != self.loaded.trim()
+    }
+
+    fn load(&mut self, path: &std::path::Path) {
+        match memory::load(path) {
+            Ok(text) => {
+                self.loaded = text.trim().to_owned();
+                self.draft.clone_from(&self.loaded);
+                self.notice = None;
+            }
+            Err(e) => self.notice = Some((format!("{e:#}"), true)),
+        }
+    }
+
+    fn save(&mut self, path: &std::path::Path) {
+        match memory::save_edited(path, &self.loaded, &self.draft) {
+            Ok(text) => {
+                self.draft.clone_from(&text);
+                self.loaded = text;
+                self.notice = Some(("Saved".into(), false));
+            }
+            Err(e) => self.notice = Some((format!("{e:#}"), true)),
+        }
+    }
 }
 
 impl BarApp {
@@ -932,6 +982,7 @@ impl BarApp {
             requested_height: BAR_HEIGHT_INITIAL,
             live_since: None,
             focused_once: false,
+            instructions: InstructionsEditor::default(),
         }
     }
 
@@ -970,6 +1021,8 @@ impl BarApp {
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        // Measure again at the new size, since scroll areas depend on the space they get.
+        ctx.request_repaint();
     }
 
     fn prompt_row(&mut self, ui: &mut egui::Ui) {
@@ -1065,6 +1118,7 @@ impl BarApp {
                 ScrollArea::vertical()
                     .id_salt("message")
                     .max_height(96.0)
+                    .min_scrolled_height(96.0)
                     .show(ui, |ui| {
                         ui.add(
                             egui::Label::new(RichText::new(text).size(13.5).color(color)).wrap(),
@@ -1133,6 +1187,21 @@ impl BarApp {
                 };
                 if icon_button(ui, &p, Icon::Activity, "Activity", style, true).clicked() {
                     self.state.log_open = !self.state.log_open;
+                }
+                if let Some(path) = self.state.base_opts.instructions_path() {
+                    let style = if self.instructions.open {
+                        IconStyle::Selected
+                    } else {
+                        IconStyle::Ghost
+                    };
+                    let label = "Instructions for every session";
+                    if icon_button(ui, &p, Icon::Bookmark, label, style, true).clicked() {
+                        self.instructions.open = !self.instructions.open;
+                        // Closing the panel keeps an unsaved draft.
+                        if self.instructions.open && !self.instructions.changed() {
+                            self.instructions.load(&path);
+                        }
+                    }
                 }
                 if icon_button(
                     ui,
@@ -1241,6 +1310,65 @@ impl BarApp {
                 });
             });
         });
+    }
+
+    fn instructions(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let Some(path) = self.state.base_opts.instructions_path() else {
+            return;
+        };
+        let editor = &mut self.instructions;
+        if editor.revision != self.state.instructions_revision && !editor.changed() {
+            editor.load(&path);
+        }
+        editor.revision = self.state.instructions_revision;
+        Frame::new()
+            .fill(p.surface)
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Instructions for every session")
+                        .size(13.5)
+                        .color(p.text),
+                );
+                ScrollArea::vertical()
+                    .id_salt("instructions")
+                    .max_height(150.0)
+                    .min_scrolled_height(150.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            TextEdit::multiline(&mut editor.draft)
+                                .font(FontId::proportional(14.0))
+                                .text_color(p.text)
+                                .frame(Frame::NONE)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(4)
+                                .hint_text(
+                                    RichText::new(
+                                        "One per line, such as “Open links in Firefox”. You can also tell Freefall to remember something.",
+                                    )
+                                    .size(14.0)
+                                    .color(p.muted),
+                                ),
+                        );
+                    });
+                ui.horizontal(|ui| {
+                    ui.set_min_height(ICON_BUTTON);
+                    let (text, color) = match &editor.notice {
+                        Some((text, true)) => (text.as_str(), p.red_text),
+                        _ if editor.changed() => ("Not saved yet", p.amber),
+                        Some((text, false)) => (text.as_str(), p.muted),
+                        None => ("Sent to Skydive when a session starts", p.muted),
+                    };
+                    ui.label(RichText::new(text).size(12.5).color(color));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if text_button(ui, &p, "Save", editor.changed()).clicked() {
+                            editor.save(&path);
+                        }
+                    });
+                });
+            });
     }
 
     fn activity(&self, ui: &mut egui::Ui) {
@@ -1373,6 +1501,7 @@ enum Icon {
     Preview,
     Clear,
     Activity,
+    Bookmark,
     Close,
     Send,
 }
@@ -1460,6 +1589,16 @@ fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32)
             path(&[(2.5, 4.0), (13.5, 4.0)]);
             path(&[(2.5, 8.0), (13.5, 8.0)]);
             path(&[(2.5, 12.0), (9.0, 12.0)]);
+        }
+        Icon::Bookmark => {
+            path(&[
+                (4.0, 2.5),
+                (12.0, 2.5),
+                (12.0, 13.5),
+                (8.0, 10.5),
+                (4.0, 13.5),
+                (4.0, 2.5),
+            ]);
         }
         Icon::Close => {
             path(&[(4.0, 4.0), (12.0, 12.0)]);
@@ -1606,6 +1745,26 @@ fn toggle_chip(
     response
 }
 
+fn text_button(ui: &mut egui::Ui, p: &Palette, label: &str, enabled: bool) -> egui::Response {
+    let (fill, color) = if enabled {
+        (p.primary, p.on_primary)
+    } else {
+        (p.border, p.muted)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), color);
+    let size = Vec2::new(galley.size().x + 28.0, ICON_BUTTON);
+    let response = clickable(ui, size, enabled, label);
+    let hover = hover_amount(ui, &response, enabled);
+    let rect = response.rect;
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(9), mix(fill, color, hover * 0.14));
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, color);
+    response
+}
+
 fn session_button(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -1742,6 +1901,9 @@ impl eframe::App for BarApp {
                 }
                 self.prompt_row(ui);
                 self.message(ui, armed);
+                if self.instructions.open {
+                    self.instructions(ui);
+                }
                 if self.state.log_open {
                     self.activity(ui);
                 }

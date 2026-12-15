@@ -9,6 +9,7 @@ mod cursor;
 pub mod demo;
 pub mod gnome_overlay;
 mod ink;
+mod memory;
 pub mod native;
 pub mod options;
 mod overlay;

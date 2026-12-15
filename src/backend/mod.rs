@@ -9,17 +9,19 @@ pub(crate) mod portal;
 mod windows;
 
 use std::{
+    path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use crate::{
     actions::Actions,
     ink::{Tone, is_drawing},
+    memory,
     options::{Mode, Options},
     overlay::OutputTarget,
     protocol::Screen,
@@ -45,6 +47,8 @@ pub struct Backend {
     pub renderer: Option<Renderer>,
     input: Input,
     actions: Actions,
+    /// Saved instructions Skydive may change, if enabled.
+    instructions: Option<PathBuf>,
     pub step: u8,
 }
 
@@ -171,6 +175,7 @@ impl Backend {
             renderer,
             input,
             actions: opts.actions.clone(),
+            instructions: opts.instructions_path(),
             step: 1,
         })
     }
@@ -229,6 +234,26 @@ impl Backend {
             "computer.confirm.cancel" => {
                 self.status("", Tone::Info).await;
                 return Ok(());
+            }
+            "computer.text" => {
+                if let Some(path) = &self.instructions
+                    && let Some(request) = cmd["text"].as_str().and_then(memory::request)
+                {
+                    let result = memory::apply(path, request);
+                    let (text, color) = match &result {
+                        Ok(text) => (text.clone(), "cyan"),
+                        Err(e) => (format!("{e:#}"), "orange"),
+                    };
+                    if let Some(renderer) = &self.renderer {
+                        renderer
+                            .apply(&json!({
+                                "type":"annotations.label", "drawing_id":"freefall-action",
+                                "x":36, "y":94, "size":28, "color":color, "text":text
+                            }))
+                            .await?;
+                    }
+                    return result.map(|_| ());
+                }
             }
             _ => {}
         }
@@ -300,7 +325,6 @@ impl Backend {
 mod tests {
     use super::*;
     use clap::Parser;
-    use serde_json::json;
 
     #[tokio::test]
     async fn manual_sandbox_starts_neutral_and_discards_previous_session_content() -> Result<()> {
@@ -373,6 +397,7 @@ mod tests {
                 renderer: None,
                 input: Input::Linux(Box::new(Linux::new(monitor))),
                 actions: Actions::default(),
+                instructions: None,
                 step: 1,
             };
             assert!(backend.modifiers().is_empty());

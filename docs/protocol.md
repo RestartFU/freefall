@@ -89,6 +89,10 @@ freefall logs failure details locally. The service rejected unsupported result f
 - `computer.safety.started`, `computer.safety.finished` and `computer.label.updated` supply status information. `computer.hangup` is acknowledged before disconnecting.
 - `--trace` records the start, negotiated directions, channel events, command results, audio statistics and shutdown. It can contain private text. Keep traces outside the checkout.
 
+## Saved instructions
+
+The service has shown no memory between sessions. Freefall reads `instructions.md` before each desktop offer and places its text in `session.context`. The context also describes `@ff remember <text>` and `@ff forget <text>`. Freefall captures these `computer.text` commands locally, whether or not an overlay is available, and acknowledges them like any other command.
+
 ## Local actions
 
 With a desktop overlay and [configured actions](../examples/hyprland.json), the client lists the available `@ff` phrases and descriptions in `session.context`. The wire protocol stays the same. For example, Skydive can send `{"type":"computer.text","text":"@ff roll"}`. Freefall looks up the exact name locally and runs the configured argument vector directly. Unknown names and extra arguments fail without typing into the focused app. The usual frame freshness, ready-state and command ID checks apply.

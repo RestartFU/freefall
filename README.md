@@ -35,6 +35,7 @@
 
 ### Platform notes
 
+- **Discord mute:** the bar's **Discord** button sends your microphone to Skydive only while you are muted or deafened on Discord. While you are unmuted, or Discord is closed, Skydive gets silence. The first click asks for the Client ID and Client Secret of an application you create on Discord's developer page, with the redirect `http://localhost`. They are stored in `$XDG_CONFIG_HOME/freefall/discord.json`, readable only by you.
 - **GNOME Wayland overlay:** GNOME Mutter does not implement `wlr-layer-shell`. Run `freefall --install-gnome-extension` and enable `freefall-overlay@freefall.local` (log out/in if GNOME Shell has not discovered it yet) for click-through ink overlays on `Main.uiGroup`. It shows Skydive's replies in one panel at the top of the screen, with a blue sphere that moves while you speak. Running the command again after an update reloads it without logging out (from extension version 2). Without the extension, freefall runs cleanly with capture, voice, and input.
 - **KDE Plasma & GNOME permissions:** Portal sessions save a single-use `restore_token` under `$XDG_STATE_HOME/freefall/` (mode `0600`) so subsequent connections skip repeating the share dialog.
 - **Linux modifiers:** Skydive's `cmd` maps to `Super` on Linux (window manager shortcuts), while `Ctrl` remains the application shortcut modifier.

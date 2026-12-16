@@ -232,6 +232,9 @@ pub struct Options {
     pub session_config: Option<PathBuf>,
     #[arg(skip)]
     pub(crate) actions: Actions,
+    /// Closed while the user must not be heard by Skydive.
+    #[arg(skip)]
+    pub(crate) mic_gate: crate::discord::Gate,
     /// Send an additional instruction on reaching the second sandbox button.
     #[arg(long, default_value = "")]
     pub steer_on_step2: String,

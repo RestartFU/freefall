@@ -7,18 +7,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Pos2, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2, ViewportBuilder, ViewportCommand,
 };
 use serde_json::json;
-use tokio::{runtime::Handle, sync::mpsc};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, watch},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::Backend,
     brand, demo,
+    discord::{self, Gate, Monitor},
     ink::Tone,
     memory,
     options::{BarTheme, Mode, Options},
@@ -109,6 +113,8 @@ pub enum BarAction {
     Disconnect,
     EmergencyStop,
     SetWakeWord(bool),
+    /// Listen only while muted on Discord.
+    SetDiscord(bool),
     UpdatePrefs {
         overlay: bool,
         hyprland_bindings: bool,
@@ -125,6 +131,7 @@ enum BarEvent {
     Session(SessionEvent),
     WakeStatus { listening: bool, text: String },
     WakeError(String),
+    Discord(discord::Status),
 }
 
 /// Pure, UI-independent state machine for the floating control bar.
@@ -145,6 +152,8 @@ pub struct BarState {
     pub double_escape: DoubleEscape,
     /// Increases when Skydive changes the saved instructions.
     pub instructions_revision: u64,
+    /// Set while Skydive may hear the user only when they are muted on Discord.
+    pub discord: Option<discord::Status>,
 }
 
 impl BarState {
@@ -174,6 +183,7 @@ impl BarState {
             logs: VecDeque::new(),
             double_escape: DoubleEscape::new(),
             instructions_revision: 0,
+            discord: None,
         }
     }
 
@@ -195,6 +205,26 @@ impl BarState {
             self.status_tone = Tone::Info;
         }
         BarAction::SetWakeWord(enabled)
+    }
+
+    pub fn set_discord(&mut self, enabled: bool) -> BarAction {
+        self.discord = enabled.then_some(discord::Status::Connecting);
+        BarAction::SetDiscord(enabled)
+    }
+
+    /// Why Skydive cannot hear the user right now, if Discord is the reason.
+    pub fn mic_paused(&self) -> Option<&'static str> {
+        use discord::Status;
+        if !self.mic && !(self.wake_word && self.is_active()) {
+            return None;
+        }
+        match self.discord.as_ref()? {
+            Status::Muted => None,
+            Status::Unmuted => Some("Not listening: unmuted on Discord"),
+            Status::Approve => Some("Not listening: allow access in Discord"),
+            Status::Connecting | Status::Waiting => Some("Not listening: waiting for Discord"),
+            Status::Failed(_) => Some("Not listening: Discord needs setup"),
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -398,6 +428,14 @@ impl BarState {
                 }
                 self.push_log(LogKind::Status, text);
             }
+            // A late report after the feature was turned off means nothing.
+            BarEvent::Discord(status) if self.discord.is_some() => {
+                if let discord::Status::Failed(text) = &status {
+                    self.push_log(LogKind::Error, text.clone());
+                }
+                self.discord = Some(status);
+            }
+            BarEvent::Discord(_) => {}
             BarEvent::WakeError(err) => {
                 self.wake_word = false;
                 self.wake_ready = false;
@@ -569,15 +607,40 @@ fn start_session(
     })
 }
 
+/// Where the Discord settings live, and whether the feature is on.
+fn discord_settings(opts: &Options) -> (Option<std::path::PathBuf>, bool) {
+    let path = (cfg!(unix) && opts.mode != Mode::Android)
+        .then(discord::Config::path)
+        .flatten();
+    // An unreadable file may have had it on. The monitor then reports what is wrong.
+    let enabled = path.as_ref().is_some_and(|path| {
+        discord::Config::load(path).map_or(true, |config| config.enabled && config.ready())
+    });
+    (path, enabled)
+}
+
 fn spawn_driver(
     runtime: &Handle,
-    base_opts: Options,
+    mut base_opts: Options,
     trace: Trace,
     mut actions: mpsc::UnboundedReceiver<BarAction>,
     events: mpsc::UnboundedSender<BarEvent>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
 ) -> tokio::task::JoinHandle<()> {
     runtime.spawn(async move {
+        let (mic_open, gate) = watch::channel(true);
+        let (discord_path, enabled) = discord_settings(&base_opts);
+        base_opts.mic_gate = Gate::new(gate.clone());
+        let follow = |enabled: bool| {
+            // Closed until Discord confirms the user is muted.
+            mic_open.send_replace(!enabled);
+            let path = discord_path.clone().filter(|_| enabled)?;
+            let (events, repaint) = (events.clone(), repaint.clone());
+            let report = move |status| emit(&events, &repaint, BarEvent::Discord(status));
+            let monitor = Monitor::new(path, mic_open.clone(), report);
+            Some(tokio::spawn(monitor.run()))
+        };
+        let mut discord = follow(enabled);
         let mut active: Option<ActiveSession> = None;
         let mut preview: Option<PreviewOverlay> = None;
         let wake_cfg = base_opts.wake_config();
@@ -659,6 +722,8 @@ fn spawn_driver(
                             emit(&events, &repaint, BarEvent::WakeError(err));
                         }
                         WakeEvent::Triggered(det) => match det.kind {
+                            // Said to people on Discord, not to Freefall.
+                            WakeKind::Start if !*gate.borrow() => {}
                             WakeKind::Start if active.is_none() => {
                                 drop_preview(&mut preview).await;
                                 if wake_cfg.chimes {
@@ -807,6 +872,13 @@ fn spawn_driver(
                                 );
                             }
                         }
+                        BarAction::SetDiscord(enabled) => {
+                            if let Some(task) = discord.take() {
+                                task.abort();
+                                let _ = task.await;
+                            }
+                            discord = follow(enabled);
+                        }
                         BarAction::UpdatePrefs {
                             overlay,
                             hyprland_bindings,
@@ -905,6 +977,9 @@ fn spawn_driver(
                 }
             }
         }
+        if let Some(task) = discord.take() {
+            task.abort();
+        }
         if let Some(w) = wake.take() {
             w.stop().await;
         }
@@ -921,9 +996,38 @@ struct BarApp {
     events: mpsc::UnboundedReceiver<BarEvent>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
     requested_height: f32,
+    resize_attempts: u32,
     live_since: Option<Instant>,
     focused_once: bool,
     instructions: InstructionsEditor,
+    discord_setup: DiscordSetup,
+}
+
+/// Form for the Discord application that may read the user's mute state.
+#[derive(Default)]
+struct DiscordSetup {
+    path: Option<std::path::PathBuf>,
+    open: bool,
+    id: String,
+    secret: String,
+    error: Option<String>,
+}
+
+impl DiscordSetup {
+    /// Stores the choice for the next start. False means an application is needed first.
+    fn store(&self, enabled: bool, application: Option<(&str, &str)>) -> Result<bool> {
+        let path = self.path.as_ref().context("No settings folder")?;
+        let mut config = discord::Config::load(path)?;
+        if let Some((id, secret)) = application {
+            config.set_application(id, secret)?;
+        }
+        if enabled && !config.ready() {
+            return Ok(false);
+        }
+        config.enabled = enabled;
+        config.save(path)?;
+        Ok(true)
+    }
 }
 
 /// Editor for the instructions applied to every session.
@@ -973,17 +1077,25 @@ impl BarApp {
         events: mpsc::UnboundedReceiver<BarEvent>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
     ) -> Self {
+        let (path, enabled) = discord_settings(&opts);
+        let mut state = BarState::new(opts);
+        state.discord = enabled.then_some(discord::Status::Connecting);
         Self {
-            palette: Palette::for_theme(opts.bar_theme),
-            state: BarState::new(opts),
+            palette: Palette::for_theme(state.base_opts.bar_theme),
+            state,
             mark,
             actions,
             events,
             repaint,
             requested_height: BAR_HEIGHT_INITIAL,
+            resize_attempts: 0,
             live_since: None,
             focused_once: false,
             instructions: InstructionsEditor::default(),
+            discord_setup: DiscordSetup {
+                path,
+                ..DiscordSetup::default()
+            },
         }
     }
 
@@ -993,7 +1105,16 @@ impl BarApp {
 
     fn drain_events(&mut self) {
         while let Ok(event) = self.events.try_recv() {
+            let failed = match &event {
+                BarEvent::Discord(discord::Status::Failed(text)) => Some(text.clone()),
+                _ => None,
+            };
             self.state.apply_bar_event(event);
+            if failed.is_some() && self.state.discord.is_some() {
+                // The fix is usually to enter the application again.
+                self.discord_setup.open = true;
+                self.discord_setup.error = failed;
+            }
         }
         if self.state.connection == ConnectionState::Connected {
             self.live_since.get_or_insert_with(Instant::now);
@@ -1014,16 +1135,21 @@ impl BarApp {
     /// tiling compositors float the bar.
     fn fit_height(&mut self, ctx: &egui::Context, content_height: f32) {
         let height = content_height.ceil();
-        if (height - self.requested_height).abs() < 0.5 {
+        if (height - self.requested_height).abs() >= 0.5 {
+            self.requested_height = height;
+            self.resize_attempts = 0;
+        } else if (ctx.content_rect().height() - height).abs() < 1.5 || self.resize_attempts >= 20 {
+            // Tiling compositors may never agree to the size.
             return;
         }
-        self.requested_height = height;
+        // A request made while the window is being mapped or resized can get lost.
+        self.resize_attempts += 1;
         let size = Vec2::new(BAR_WIDTH, height);
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         // Measure again at the new size, since scroll areas depend on the space they get.
-        ctx.request_repaint();
+        ctx.request_repaint_after(Duration::from_millis(50));
     }
 
     fn prompt_row(&mut self, ui: &mut egui::Ui) {
@@ -1132,7 +1258,11 @@ impl BarApp {
         let p = self.palette;
         let (label, color, pulse) = match self.state.connection {
             ConnectionState::Disconnected => {
-                (format!("Ready on {}", self.target()), p.faint, false)
+                let label = match self.state.base_opts.mode {
+                    Mode::Linux | Mode::Windows => "Ready".to_owned(),
+                    _ => format!("Ready on {}", self.target()),
+                };
+                (label, p.faint, false)
             }
             ConnectionState::Connecting => ("Connecting".to_owned(), p.amber, true),
             ConnectionState::Connected => {
@@ -1144,6 +1274,12 @@ impl BarApp {
                 )
             }
             ConnectionState::Demo => ("Overlay preview".to_owned(), p.accent, false),
+        };
+        let (label, color, pulse) = match self.state.mic_paused() {
+            Some(_) if self.state.connection == ConnectionState::Connected => {
+                ("Not listening".to_owned(), p.amber, false)
+            }
+            _ => (label, color, pulse),
         };
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
         if pulse {
@@ -1309,8 +1445,128 @@ impl BarApp {
                 } else {
                     "Talk to Freefall during the next session"
                 });
+
+                if self.discord_setup.path.is_some() {
+                    self.discord_chip(ui);
+                }
             });
         });
+    }
+
+    fn discord_chip(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let mut on = self.state.discord.is_some();
+        let waiting = on && self.state.discord != Some(discord::Status::Muted);
+        let chip = toggle_chip(ui, &p, &mut on, Icon::Headset, "Discord", true, waiting)
+            .on_hover_text(
+                self.state
+                    .mic_paused()
+                    .unwrap_or("Listen only while you are muted on Discord"),
+            );
+        if !chip.clicked() {
+            return;
+        }
+        if !on && self.discord_setup.open {
+            self.discord_setup.open = false;
+        }
+        match self.discord_setup.store(on, None) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.discord_setup.open = !self.discord_setup.open;
+                return;
+            }
+            Err(e) => {
+                // Still applies now, but not after a restart.
+                let event = SessionEvent::Status {
+                    text: format!("{e:#}"),
+                    tone: Tone::Error,
+                };
+                self.state.apply_event(event);
+            }
+        }
+        let action = self.state.set_discord(on);
+        self.dispatch(action);
+    }
+
+    fn discord_form(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let mut connect = false;
+        let form = &mut self.discord_setup;
+        Frame::new()
+            .fill(p.surface)
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Connect Discord once")
+                        .size(13.5)
+                        .color(p.text),
+                );
+                let redirect = discord::REDIRECT;
+                for step in [
+                    "1.  Open the Discord developer page and press New Application. Any name works.".to_owned(),
+                    format!("2.  In its OAuth2 page, add the redirect {redirect} and save."),
+                    "3.  Copy the Client ID and Client Secret from that page into the fields below.".to_owned(),
+                ] {
+                    ui.label(RichText::new(step).size(13.0).color(p.muted));
+                }
+                ui.horizontal(|ui| {
+                    ui.set_min_height(ICON_BUTTON);
+                    for (value, hint, hidden) in [
+                        (&mut form.id, "Client ID", false),
+                        (&mut form.secret, "Client Secret", true),
+                    ] {
+                        Frame::new()
+                            .fill(p.panel)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    TextEdit::singleline(value)
+                                        .password(hidden)
+                                        .font(FontId::proportional(13.0))
+                                        .text_color(p.text)
+                                        .frame(Frame::NONE)
+                                        .desired_width(175.0)
+                                        .hint_text(RichText::new(hint).size(13.0).color(p.muted)),
+                                );
+                            });
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let ready = !form.id.trim().is_empty() && !form.secret.trim().is_empty();
+                        connect = text_button(ui, &p, "Connect", ready).clicked();
+                        if text_button(ui, &p, "Open page", true).clicked()
+                            && let Err(e) = std::process::Command::new("xdg-open")
+                                .arg(discord::DEVELOPER_PAGE)
+                                .spawn()
+                        {
+                            form.error = Some(format!("Opening the page: {e}"));
+                        }
+                    });
+                });
+                let (text, color) = match &form.error {
+                    Some(text) => (text.as_str(), p.red_text),
+                    None => (
+                        "Discord then asks you to allow it. Freefall only reads your voice settings.",
+                        p.muted,
+                    ),
+                };
+                ui.label(RichText::new(text).size(12.5).color(color));
+            });
+        if connect {
+            match form.store(true, Some((&form.id, &form.secret))) {
+                Ok(_) => {
+                    *form = DiscordSetup {
+                        path: form.path.take(),
+                        ..DiscordSetup::default()
+                    };
+                    let action = self.state.set_discord(true);
+                    self.dispatch(action);
+                }
+                Err(e) => form.error = Some(format!("{e:#}")),
+            }
+        }
     }
 
     fn instructions(&mut self, ui: &mut egui::Ui) {
@@ -1496,6 +1752,7 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 #[derive(Clone, Copy)]
 enum Icon {
     Mic,
+    Headset,
     Wave,
     Pen,
     Keyboard,
@@ -1533,6 +1790,22 @@ fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32)
                 .collect();
             path(&cup);
             path(&[(8.0, 12.25), (8.0, 14.5)]);
+        }
+        Icon::Headset => {
+            let band: Vec<_> = (0..=12)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (1.0 + i as f32 / 12.0);
+                    (8.0 + 5.5 * a.cos(), 8.5 + 5.5 * a.sin())
+                })
+                .collect();
+            path(&band);
+            for x in [2.5, 13.5] {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(at(x, 10.5), Vec2::new(3.2, 5.0)),
+                    1.4,
+                    color,
+                );
+            }
         }
         Icon::Wave => {
             for (x, h) in [(2.0, 1.5), (5.0, 4.0), (8.0, 6.0), (11.0, 3.0), (14.0, 1.5)] {
@@ -1904,16 +2177,22 @@ impl eframe::App for BarApp {
                 if window_drag(ui).drag_started() {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
-                self.prompt_row(ui);
-                self.message(ui, armed);
-                if self.instructions.open {
-                    self.instructions(ui);
-                }
-                if self.state.log_open {
-                    self.activity(ui);
-                }
-                self.controls_row(ui);
-                ui.min_rect().height()
+                // The panel itself always fills the window, so measure only what is in it.
+                let content = ui.vertical(|ui| {
+                    self.prompt_row(ui);
+                    self.message(ui, armed);
+                    if self.instructions.open {
+                        self.instructions(ui);
+                    }
+                    if self.discord_setup.open {
+                        self.discord_form(ui);
+                    }
+                    if self.state.log_open {
+                        self.activity(ui);
+                    }
+                    self.controls_row(ui);
+                });
+                content.response.rect.height()
             })
             .inner;
 
@@ -2218,6 +2497,22 @@ mod tests {
         assert!(state.wake_word);
         assert!(state.status_line.contains("Starting wake-word"));
         Ok(())
+    }
+
+    #[test]
+    fn discord_mute_decides_whether_the_bar_says_it_listens() {
+        use discord::Status;
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar", "--mic"]));
+        state.apply_bar_event(BarEvent::Discord(Status::Unmuted));
+        assert_eq!((state.mic_paused(), &state.discord), (None, &None));
+        assert_eq!(state.set_discord(true), BarAction::SetDiscord(true));
+        assert!(state.mic_paused().is_some(), "unknown is not muted");
+        state.apply_bar_event(BarEvent::Discord(Status::Muted));
+        assert_eq!(state.mic_paused(), None);
+        state.apply_bar_event(BarEvent::Discord(Status::Unmuted));
+        assert!(state.mic_paused().is_some());
+        state.set_discord(false);
+        assert_eq!(state.mic_paused(), None);
     }
 
     #[test]

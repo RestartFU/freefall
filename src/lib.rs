@@ -7,6 +7,7 @@ mod brand;
 pub mod browser;
 mod cursor;
 pub mod demo;
+pub mod discord;
 pub mod gnome_overlay;
 mod ink;
 mod memory;

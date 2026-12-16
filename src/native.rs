@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::Backend,
+    discord::Gate,
     ink::Tone,
     options::{Mode, Options},
     process::Worker,
@@ -25,8 +26,29 @@ async fn send(writer: &mut ChildStdin, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn write(mut writer: ChildStdin, mut packets: mpsc::Receiver<Packet>) -> Result<()> {
-    while let Some(packet) = packets.recv().await {
+fn mic(open: bool) -> Vec<u8> {
+    json!({"kind":"mic","open":open}).to_string().into_bytes()
+}
+
+async fn write(
+    mut writer: ChildStdin,
+    mut packets: mpsc::Receiver<Packet>,
+    mut gate: Gate,
+) -> Result<()> {
+    // The gate may have moved during the handshake.
+    let open = gate.open();
+    send(&mut writer, &mic(open)).await?;
+    loop {
+        let packet = tokio::select! {
+            // Ahead of queued frames, so speech meant for others is cut right away.
+            biased;
+            open = gate.changed() => {
+                send(&mut writer, &mic(open)).await?;
+                continue;
+            }
+            packet = packets.recv() => packet,
+        };
+        let Some(packet) = packet else { break };
         match packet {
             Packet::Json(event) => send(&mut writer, &serde_json::to_vec(&event)?).await?,
             Packet::Frame(jpeg, delivered) => {
@@ -54,7 +76,7 @@ async fn handshake(
     worker: &mut Worker,
     trace: &Trace,
 ) -> Result<()> {
-    let config = json!({"mic":opts.mic,"play":opts.play_audio,"input":opts.audio_input,"output":opts.audio_output});
+    let config = json!({"mic":opts.mic,"play":opts.play_audio,"input":opts.audio_input,"output":opts.audio_output,"closed":!opts.mic_gate.clone().open()});
     send(worker.stdin()?, &serde_json::to_vec(&config)?).await?;
     let line = worker
         .reader
@@ -111,7 +133,11 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
             handshake(opts, &backend, &mut worker, &trace).await?;
             let stdin = worker.writer.take().context("Media input closed")?;
             // Finish writing any in-flight packet before closing the pipe.
-            writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
+            writer = Some(tokio::spawn(write(
+                stdin,
+                peer.outgoing,
+                opts.mic_gate.clone(),
+            )));
             tokio::select! {
                 result = session.run(&mut backend,events) => result?,
                 result = read(&mut worker,peer.incoming) => result?,
@@ -314,7 +340,11 @@ async fn run_attempt(
         let exchange = async {
             handshake(opts, backend, &mut worker, trace).await?;
             let stdin = worker.writer.take().context("Media input closed")?;
-            writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
+            writer = Some(tokio::spawn(write(
+                stdin,
+                peer.outgoing,
+                opts.mic_gate.clone(),
+            )));
             tokio::select! {
                 result = session.run_with_control(backend, events, Some(control)) => result?,
                 result = read(&mut worker, peer.incoming) => result?,

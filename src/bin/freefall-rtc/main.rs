@@ -224,6 +224,10 @@ async fn run(
             }
         } else {
             let msg: Value = serde_json::from_slice(&packet)?;
+            if msg["kind"] == "mic" {
+                sound.set_open(msg["open"] == true);
+                continue;
+            }
             ensure!(msg["kind"] == "dc_send", "unknown parent message");
             dc.send_text(msg["event"].to_string()).await?;
         }

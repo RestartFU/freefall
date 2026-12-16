@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 use std::time::Duration;
 
@@ -51,6 +51,8 @@ pub struct Options {
     pub play: bool,
     pub input: Option<PathBuf>,
     pub output: Option<PathBuf>,
+    /// Start by sending silence, until the parent opens the microphone.
+    pub closed: bool,
 }
 
 #[derive(Default)]
@@ -530,6 +532,7 @@ impl Source {
         mut self,
         track: Arc<TrackLocalStaticSample>,
         stats: Arc<Stats>,
+        open: Arc<AtomicBool>,
     ) -> Result<()> {
         #[cfg(not(windows))]
         let mut mic = if matches!(self, Self::Mic) {
@@ -587,6 +590,10 @@ impl Source {
                     }
                 }
                 Self::Silent => pcm.fill(0),
+            }
+            // Keep reading while closed, so nothing said meanwhile is sent afterwards.
+            if !open.load(Relaxed) {
+                pcm.fill(0);
             }
             if !matches!(self, Self::Silent)
                 && let Some(level) = voice.update(&pcm)
@@ -705,6 +712,7 @@ pub struct Audio {
     source: Option<Source>,
     sink: Arc<Mutex<Sink>>,
     stats: Arc<Stats>,
+    open: Arc<AtomicBool>,
     tx: Option<JoinHandle<()>>,
 }
 
@@ -714,8 +722,13 @@ impl Audio {
             source: Some(Source::open(options)?),
             sink: Arc::new(Mutex::new(Sink::open(options)?)),
             stats: Arc::default(),
+            open: Arc::new(AtomicBool::new(!options.closed)),
             tx: None,
         })
+    }
+
+    pub fn set_open(&self, open: bool) {
+        self.open.store(open, Relaxed);
     }
 
     pub fn receive(&self, pc: &RTCPeerConnection) {
@@ -752,12 +765,13 @@ impl Audio {
 
     pub fn start(&mut self, track: Arc<TrackLocalStaticSample>, dc: Arc<RTCDataChannel>) {
         let stats = self.stats.clone();
+        let open = self.open.clone();
         let source = self.source.take().expect("audio already started");
         self.tx = Some(tokio::spawn(async move {
             while dc.ready_state() != RTCDataChannelState::Open {
                 time::sleep(PERIOD).await;
             }
-            if let Err(e) = source.transmit(track, stats).await {
+            if let Err(e) = source.transmit(track, stats, open).await {
                 send(json!({"kind":"fatal","message":format!("Audio input failed: {e:#}")}));
             }
         }));
@@ -817,10 +831,15 @@ mod tests {
 
     #[tokio::test]
     async fn opus_over_local_webrtc_reaches_the_wav_sink() -> Result<()> {
-        time::timeout(Duration::from_secs(8), loopback()).await?
+        time::timeout(Duration::from_secs(8), loopback(true)).await?
     }
 
-    async fn loopback() -> Result<()> {
+    #[tokio::test]
+    async fn closed_microphone_sends_only_silence() -> Result<()> {
+        time::timeout(Duration::from_secs(8), loopback(false)).await?
+    }
+
+    async fn loopback(open: bool) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let input = dir.path().join("tone.wav");
         let output = dir.path().join("result.wav");
@@ -860,7 +879,8 @@ mod tests {
         {
             time::sleep(PERIOD).await;
         }
-        let tx = tokio::spawn(source.transmit(track, Arc::default()));
+        let tx =
+            tokio::spawn(source.transmit(track, Arc::default(), Arc::new(AtomicBool::new(open))));
         while sound.stats.rx_samples.load(Relaxed) < 16_000 {
             time::sleep(PERIOD).await;
         }
@@ -873,6 +893,10 @@ mod tests {
         let pcm = recording
             .samples::<i16>()
             .collect::<hound::Result<Vec<_>>>()?;
+        if !open {
+            assert!(peak(&pcm) < 10, "heard {}", peak(&pcm));
+            return Ok(());
+        }
         assert!(peak(&pcm) > 5000);
         let crossings = pcm.windows(2).filter(|s| s[0] < 0 && s[1] >= 0).count();
         let hz = crossings * 48000 / pcm.len();

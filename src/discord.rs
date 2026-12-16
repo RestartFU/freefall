@@ -25,6 +25,8 @@ const SCOPES: [&str; 2] = ["rpc", "rpc.voice.read"];
 const REPLY: Duration = Duration::from_secs(10);
 const APPROVAL: Duration = Duration::from_secs(120);
 const RETRY: Duration = Duration::from_secs(3);
+/// Length of the secrets Discord hands out, to explain a mistyped one.
+const SECRET_LENGTH: usize = 32;
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 /// Whether microphone audio may leave the computer. Open unless something controls it.
@@ -219,6 +221,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Rpc<S> {
     }
 }
 
+/// Explains a refused sign-in without repeating the secret.
+fn refusal(reason: &str, secret: &str) -> String {
+    let length = secret.chars().count();
+    if reason != "invalid_client" {
+        format!("Discord refused the sign-in. Check that the redirect is exactly {REDIRECT}")
+    } else if length == SECRET_LENGTH {
+        "Discord says the Client Secret is wrong. Copy it again, or reset it there".into()
+    } else {
+        format!(
+            "The Client Secret is wrong: it has {length} characters instead of {SECRET_LENGTH}. Paste it with Ctrl+V"
+        )
+    }
+}
+
 /// Deafening also silences the user.
 fn muted(settings: &Value) -> Option<bool> {
     let mute = settings["mute"].as_bool();
@@ -353,7 +369,7 @@ impl<F: Fn(Status)> Monitor<F> {
                 ("grant_type", "refresh_token"),
                 ("refresh_token", &config.refresh_token.clone()),
             ];
-            if self.token(config, &form).await? && self.authenticate(rpc, config).await? {
+            if self.token(config, &form).await?.is_ok() && self.authenticate(rpc, config).await? {
                 return Ok(());
             }
         }
@@ -374,12 +390,11 @@ impl<F: Fn(Status)> Monitor<F> {
             ("code", code),
             ("redirect_uri", REDIRECT),
         ];
-        let signed_in = self.token(config, &form).await? && self.authenticate(rpc, config).await?;
-        if !signed_in {
-            return Err(NeedsUser(format!(
-                "Discord refused the sign-in. Check the Client Secret and the redirect {REDIRECT}"
-            ))
-            .into());
+        if let Err(reason) = self.token(config, &form).await? {
+            return Err(NeedsUser(refusal(&reason, &config.client_secret)).into());
+        }
+        if !self.authenticate(rpc, config).await? {
+            return Err(NeedsUser("Discord refused the new sign-in. Try again".into()).into());
         }
         Ok(())
     }
@@ -396,8 +411,13 @@ impl<F: Fn(Status)> Monitor<F> {
         Ok(rpc.call("AUTHENTICATE", None, args, REPLY).await?.is_ok())
     }
 
-    /// Trades a code or refresh token for new tokens. False means Discord refused it.
-    async fn token(&self, config: &mut Config, form: &[(&str, &str)]) -> Result<bool> {
+    /// Trades a code or refresh token for new tokens. The inner error is Discord's reason
+    /// for refusing.
+    async fn token(
+        &self,
+        config: &mut Config,
+        form: &[(&str, &str)],
+    ) -> Result<Result<(), String>> {
         let mut form = form.to_vec();
         let (id, secret) = (config.client_id.clone(), config.client_secret.clone());
         form.extend([("client_id", id.as_str()), ("client_secret", &secret)]);
@@ -413,7 +433,8 @@ impl<F: Fn(Status)> Monitor<F> {
         let status = response.status();
         if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED
         {
-            return Ok(false);
+            let reply: Value = response.json().await.unwrap_or_default();
+            return Ok(Err(reply["error"].as_str().unwrap_or_default().to_owned()));
         }
         ensure!(
             status.is_success(),
@@ -426,7 +447,7 @@ impl<F: Fn(Status)> Monitor<F> {
         // The bar may have switched the feature since this copy was read.
         config.enabled = Config::load(&self.path)?.enabled;
         config.save(&self.path)?;
-        Ok(true)
+        Ok(Ok(()))
     }
 }
 
@@ -567,6 +588,15 @@ mod tests {
             Ok(())
         })
         .await?
+    }
+
+    #[test]
+    fn refusals_say_what_to_fix_and_never_show_the_secret() {
+        let secret = "s".repeat(31);
+        let text = refusal("invalid_client", &secret);
+        assert!(text.contains("31 characters") && !text.contains(&secret));
+        assert!(!refusal("invalid_client", &"s".repeat(32)).contains("characters"));
+        assert!(refusal("invalid_grant", &secret).contains(REDIRECT));
     }
 
     #[tokio::test]

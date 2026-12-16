@@ -1114,6 +1114,13 @@ impl BarApp {
                 // The fix is usually to enter the application again.
                 self.discord_setup.open = true;
                 self.discord_setup.error = failed;
+                // Only the secret has to be entered again.
+                if let Some(path) = &self.discord_setup.path
+                    && self.discord_setup.id.is_empty()
+                    && let Ok(config) = discord::Config::load(path)
+                {
+                    self.discord_setup.id = config.client_id;
+                }
             }
         }
         if self.state.connection == ConnectionState::Connected {

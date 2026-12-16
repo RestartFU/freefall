@@ -89,7 +89,12 @@ impl Screen {
         });
         if self.ink {
             computer["drawing"] = json!({"supported":["ink","annotations.clear"]});
-            context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels. Answer spoken or typed questions on screen with a brief, readable text1 ink reply. Leave room for the reply and keep it visible until the next request.");
+            context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels.");
+            if matches!(opts.mode, Mode::Linux | Mode::Windows) {
+                context.push_str(" Freefall shows messages to the user in one panel at the top center of the screen. Send every answer, question or progress note as text1 at point 0,0, brief and in a single command. Freefall lays it out, so do not split it into lines or choose a size. Use text1 at any other point only for a label of a few words next to something you have just outlined. Everything you draw disappears by itself after a few seconds, so do not erase it. A blue sphere in the panel means the user is speaking.");
+            } else {
+                context.push_str(" Answer spoken or typed questions on screen with a brief, readable text1 ink reply. Leave room for the reply and keep it visible until the next request.");
+            }
             if opts.has_local_actions() {
                 opts.actions.describe(&mut context);
             } else {

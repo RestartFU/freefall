@@ -70,6 +70,57 @@ impl Stats {
     }
 }
 
+/// Tells speech from background noise, and how loud it is from 0 to 1.
+struct Voice {
+    floor: f64,
+    loud: u32,
+    quiet: u32,
+    speaking: bool,
+}
+
+impl Voice {
+    const START: u32 = 3;
+    /// Half a second, so pauses between words do not count as the end.
+    const STOP: u32 = 25;
+
+    fn new() -> Self {
+        Self {
+            floor: 60.0,
+            loud: 0,
+            quiet: 0,
+            speaking: false,
+        }
+    }
+
+    /// Takes one 20 ms frame. Returns a level while speaking, and -1 once at the end.
+    fn update(&mut self, pcm: &[i16]) -> Option<f64> {
+        let power: f64 = pcm.iter().map(|v| f64::from(*v).powi(2)).sum();
+        let rms = (power / pcm.len().max(1) as f64).sqrt();
+        // Follow the room down quickly and up slowly, so speech does not raise the bar.
+        let rate = if rms < self.floor { 0.2 } else { 0.002 };
+        self.floor += (rms - self.floor) * rate;
+        let threshold = (self.floor * 3.0).clamp(150.0, 1500.0);
+        if rms > threshold {
+            self.loud += 1;
+            self.quiet = 0;
+        } else {
+            self.loud = 0;
+            self.quiet += 1;
+        }
+        if !self.speaking {
+            self.speaking = self.loud >= Self::START;
+            if !self.speaking {
+                return None;
+            }
+        } else if self.quiet >= Self::STOP {
+            self.speaking = false;
+            return Some(-1.0);
+        }
+        // Loudness is heard in ratios: 150 is the faintest speech here, 6000 is loud.
+        Some(((rms.max(1.0) / 150.0).ln() / 40.0f64.ln()).clamp(0.0, 1.0))
+    }
+}
+
 fn peak(pcm: &[i16]) -> u64 {
     pcm.iter()
         .map(|v| u64::from(v.unsigned_abs()))
@@ -496,6 +547,8 @@ impl Source {
         let mut clock = time::interval(PERIOD);
         clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut pcm = [0i16; FRAME];
+        let mut voice = Voice::new();
+        let mut frame = 0u32;
         loop {
             clock.tick().await;
             match &mut self {
@@ -534,6 +587,15 @@ impl Source {
                     }
                 }
                 Self::Silent => pcm.fill(0),
+            }
+            if !matches!(self, Self::Silent)
+                && let Some(level) = voice.update(&pcm)
+            {
+                // 25 updates a second are enough. The overlay smooths them.
+                frame = frame.wrapping_add(1);
+                if level < 0.0 || frame.is_multiple_of(2) {
+                    send(json!({"kind":"voice","level":level}));
+                }
             }
             let data = Bytes::from(codec.encode_vec(&pcm, 4000)?);
             // The connection state decides when a network loss ends the session. Until then
@@ -719,6 +781,29 @@ mod tests {
     use webrtc::api::setting_engine::SettingEngine;
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
     use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
+
+    #[test]
+    fn voice_ignores_noise_and_bridges_short_pauses() {
+        let frame = |amplitude: f64| -> Vec<i16> {
+            (0..FRAME)
+                .map(|i| ((i as f64 * 0.05).sin() * amplitude) as i16)
+                .collect()
+        };
+        let mut voice = Voice::new();
+        let mut run = |amplitude, frames| -> Vec<f64> {
+            (0..frames)
+                .filter_map(|_| voice.update(&frame(amplitude)))
+                .collect()
+        };
+        assert!(run(40.0, 100).is_empty(), "room noise");
+        assert!(run(8000.0, 2).is_empty(), "a click");
+        run(0.0, 30);
+        let speech = run(8000.0, 20);
+        assert!(speech.len() > 15 && speech.iter().all(|l| *l > 0.8));
+        assert!(run(0.0, 20).iter().all(|l| *l >= 0.0), "a short pause");
+        assert_eq!(run(0.0, 20).last(), Some(&-1.0));
+        assert!(run(0.0, 50).is_empty());
+    }
 
     async fn gather(
         pc: &RTCPeerConnection,

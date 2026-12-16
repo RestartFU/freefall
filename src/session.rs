@@ -221,6 +221,7 @@ impl Session<'_> {
         &self,
         mut input: mpsc::Receiver<Value>,
         commands: mpsc::Sender<Value>,
+        renderer: Option<Renderer>,
     ) -> Result<()> {
         let mut refused = None;
         while let Some(packet) = input.recv().await {
@@ -232,6 +233,11 @@ impl Session<'_> {
                     self.notify(SessionEvent::Log(message.to_owned()));
                 }
                 "fatal" => bail!("{}", packet["message"].as_str().unwrap_or("Media error")),
+                "voice" => {
+                    if let Some(renderer) = &renderer {
+                        renderer.voice(packet["level"].as_f64().unwrap_or(-1.0));
+                    }
+                }
                 "lost" => return Err(ConnectionLost.into()),
                 // Only a change matters. The first "up" comes before session.created.
                 "link" if *self.ready.borrow() => {
@@ -463,6 +469,13 @@ impl Session<'_> {
                                 "Both targets clicked"
                             }
                         );
+                        if stop {
+                            // Otherwise the bar looks ready while nobody is listening.
+                            self.notify(SessionEvent::Status {
+                                text: "Skydive hung up. Press Start to talk again.".into(),
+                                tone: Tone::Warning,
+                            });
+                        }
                         sleep(Duration::from_millis(250)).await;
                         break;
                     }
@@ -579,7 +592,7 @@ impl Session<'_> {
             }
         };
         tokio::select! {
-            result = self.receive(input,send) => result,
+            result = self.receive(input,send,renderer.clone()) => result,
             result = self.commands(backend,commands) => result,
             result = self.frames(capture) => result,
             result = self.startup(), if self.opts.transport()==Transport::Rust => result,

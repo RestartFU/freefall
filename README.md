@@ -35,7 +35,7 @@
 
 ### Platform notes
 
-- **GNOME Wayland overlay:** GNOME Mutter does not implement `wlr-layer-shell`. Run `freefall --install-gnome-extension` and enable `freefall-overlay@freefall.local` (log out/in if GNOME Shell has not discovered it yet) for click-through ink overlays on `Main.uiGroup`. Without the extension, freefall runs cleanly with capture, voice, and input.
+- **GNOME Wayland overlay:** GNOME Mutter does not implement `wlr-layer-shell`. Run `freefall --install-gnome-extension` and enable `freefall-overlay@freefall.local` (log out/in if GNOME Shell has not discovered it yet) for click-through ink overlays on `Main.uiGroup`. It shows Skydive's replies in one panel at the top of the screen, with a blue sphere that moves while you speak. Running the command again after an update reloads it without logging out (from extension version 2). Without the extension, freefall runs cleanly with capture, voice, and input.
 - **KDE Plasma & GNOME permissions:** Portal sessions save a single-use `restore_token` under `$XDG_STATE_HOME/freefall/` (mode `0600`) so subsequent connections skip repeating the share dialog.
 - **Linux modifiers:** Skydive's `cmd` maps to `Super` on Linux (window manager shortcuts), while `Ctrl` remains the application shortcut modifier.
 - **Android:** Verified on a fresh Android 16 emulator (Settings search, scrolling, drag gestures); physical devices remain untested. Set `ANDROID_SERIAL` to the intended device from `adb devices` before running:

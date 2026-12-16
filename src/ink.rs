@@ -16,7 +16,7 @@ use tiny_skia::{
     PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform,
 };
 
-type Point = (f64, f64);
+pub(crate) type Point = (f64, f64);
 
 struct TextEngine {
     font_system: FontSystem,
@@ -45,6 +45,9 @@ fn text_engine() -> &'static Mutex<TextEngine> {
                 font_system.db_mut().set_sans_serif_family("Ubuntu");
             }
         }
+        font_system
+            .db_mut()
+            .load_font_data(crate::brand::UI_FONT.to_vec());
         Mutex::new(TextEngine {
             font_system,
             swash_cache: SwashCache::new(),
@@ -151,6 +154,19 @@ pub(crate) struct TextBlock {
 
 impl TextBlock {
     pub(crate) fn new(text: &str, size: f64, max_width: i32) -> Result<Self> {
+        let attrs = Attrs::new().family(Family::SansSerif).weight(Weight::BOLD);
+        Self::with_attrs(text, size, max_width, &attrs)
+    }
+
+    /// Text in the same typeface as the control bar.
+    fn ui(text: &str, size: f64, max_width: i32) -> Result<Self> {
+        let attrs = Attrs::new()
+            .family(Family::Name("Adwaita Sans"))
+            .weight(Weight::MEDIUM);
+        Self::with_attrs(text, size, max_width, &attrs)
+    }
+
+    fn with_attrs(text: &str, size: f64, max_width: i32, attrs: &Attrs<'_>) -> Result<Self> {
         ensure!(
             !text.contains('\0') && text.len() <= 64 * 1024,
             "Invalid display text"
@@ -165,8 +181,7 @@ impl TextBlock {
         let mut borrowed = buffer.borrow_with(&mut engine.font_system);
         borrowed.set_wrap(Wrap::WordOrGlyph);
         borrowed.set_size(Some(max_width.max(1) as f32), None);
-        let attrs = Attrs::new().family(Family::SansSerif).weight(Weight::BOLD);
-        borrowed.set_text(text, &attrs, Shaping::Advanced, None);
+        borrowed.set_text(text, attrs, Shaping::Advanced, None);
         borrowed.shape_until_scroll(false);
 
         let mut max_w = 0.0f32;
@@ -237,7 +252,7 @@ fn coordinate(value: &Value, last: Option<f64>) -> Result<f64> {
     Ok(n)
 }
 
-fn point(value: &Value, previous: Option<Point>) -> Result<Point> {
+pub(crate) fn point(value: &Value, previous: Option<Point>) -> Result<Point> {
     let pair = |x: &Value, y: &Value| -> Result<Point> {
         Ok((
             coordinate(x, previous.map(|p| p.0))?,
@@ -342,7 +357,7 @@ fn stroke_path(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Info,
     Warning,
@@ -367,8 +382,23 @@ pub struct Ink {
     replies: Vec<Reply>,
     positions: HashMap<String, Point>,
     shapes: Vec<Value>,
-    status: Option<(String, Tone)>,
+    status: Option<Message>,
+    reply: Option<Message>,
+    /// Someone else shows messages, so `paint` leaves them out.
+    pub(crate) messages_elsewhere: bool,
+    /// Changes whenever anything other than a message does.
+    pub(crate) revision: u64,
 }
+
+/// Text for the panel at the top of the screen.
+struct Message {
+    text: String,
+    tone: Tone,
+    expires: Value,
+}
+
+/// Strokes are kept at this multiple of the video size, so they stay sharp on the screen.
+const STROKE_DENSITY: f32 = 2.0;
 
 pub fn is_drawing(kind: &str) -> bool {
     let short = kind.rsplit('.').next().unwrap_or_default();
@@ -397,7 +427,11 @@ pub fn is_drawing(kind: &str) -> bool {
             | "pen7"
     ) || matches!(
         kind,
-        "annotation.text" | "annotations.text" | "drawing.text" | "annotations.expire"
+        "annotation.text"
+            | "annotations.text"
+            | "drawing.text"
+            | "annotations.expire"
+            | "annotations.reply"
     )
 }
 
@@ -412,24 +446,61 @@ impl Ink {
             positions: HashMap::new(),
             shapes: vec![],
             status: None,
+            reply: None,
+            messages_elsewhere: false,
+            revision: 0,
         }
     }
 
     pub fn reset(&mut self) {
-        *self = Self::new(self.width as u32, self.height as u32);
+        *self = Self {
+            messages_elsewhere: self.messages_elsewhere,
+            revision: self.revision + 1,
+            ..Self::new(self.width as u32, self.height as u32)
+        };
     }
 
-    pub fn set_status(&mut self, text: String, tone: Tone) {
-        self.status = (!text.trim().is_empty() && !text.contains('\0'))
-            .then(|| (text.chars().take(500).collect(), tone));
+    /// What the panel should show. A status matters more than an earlier reply.
+    pub fn message(&self) -> Option<(&str, Tone)> {
+        let message = self.status.as_ref().or(self.reply.as_ref())?;
+        Some((&message.text, message.tone))
+    }
+
+    pub fn set_status(&mut self, text: String, tone: Tone, expires: Value) {
+        self.status = (!text.trim().is_empty() && !text.contains('\0')).then(|| Message {
+            text: text.chars().take(500).collect(),
+            tone,
+            expires,
+        });
     }
 
     pub fn apply(&mut self, cmd: &Value) -> Result<()> {
         let kind = cmd["type"].as_str().context("Missing drawing type")?;
         ensure!(is_drawing(kind), "Unsupported drawing type");
         let short = kind.rsplit('.').next().unwrap_or_default();
+        if short == "reply" {
+            let text = cmd["text"].as_str().context("Missing reply text")?;
+            ensure!(!text.trim().is_empty(), "Empty ink text");
+            ensure!(!text.contains('\0'), "Invalid display text");
+            if cmd["points"].is_array() {
+                let path = points(&cmd["points"], self.positions.get("text1").copied())?;
+                self.positions.insert("text1".into(), *path.last().unwrap());
+            }
+            self.reply = Some(Message {
+                text: text.to_owned(),
+                tone: if cmd["tone"] == "warning" {
+                    Tone::Warning
+                } else {
+                    Tone::Info
+                },
+                expires: cmd["expires"].clone(),
+            });
+            return Ok(());
+        }
+        self.revision += 1;
         match short {
             "clear" => {
+                self.reply = None;
                 self.surface = None;
                 self.replies.clear();
                 self.positions.clear();
@@ -440,6 +511,9 @@ impl Ink {
                 let id = &cmd["expires"];
                 self.shapes.retain(|s| s["expires"] != *id);
                 self.replies.retain(|r| r.expires != *id);
+                for message in [&mut self.reply, &mut self.status] {
+                    message.take_if(|m| m.expires == *id);
+                }
                 if self.surface_expires == *id {
                     self.surface = None;
                 }
@@ -501,8 +575,11 @@ impl Ink {
         } else {
             if self.surface.is_none() {
                 self.surface = Some(
-                    Pixmap::new(self.width as u32, self.height as u32)
-                        .context("Failed to allocate ink surface")?,
+                    Pixmap::new(
+                        (self.width as f32 * STROKE_DENSITY) as u32,
+                        (self.height as f32 * STROKE_DENSITY) as u32,
+                    )
+                    .context("Failed to allocate ink surface")?,
                 );
             }
             let surface = self.surface.as_mut().unwrap();
@@ -511,7 +588,8 @@ impl Ink {
             if tool == "eraser" {
                 paint.blend_mode = BlendMode::Clear;
             }
-            stroke_path(surface, &path, size as f32, &paint, Transform::identity());
+            let dense = Transform::from_scale(STROKE_DENSITY, STROKE_DENSITY);
+            stroke_path(surface, &path, size as f32, &paint, dense);
             if tool == "eraser" {
                 self.erase_labels(&path, size as f32)?;
             }
@@ -598,38 +676,16 @@ impl Ink {
                 blend_mode: BlendMode::SourceOver,
                 quality: FilterQuality::Bilinear,
             };
-            pixmap.draw_pixmap(0, 0, ink.as_ref(), &paint, scale, None);
+            let placed = scale.pre_scale(1.0 / STROKE_DENSITY, 1.0 / STROKE_DENSITY);
+            pixmap.draw_pixmap(0, 0, ink.as_ref(), &paint, placed, None);
         }
         for reply in &self.replies {
             self.draw_reply(pixmap, scale, reply)?;
         }
-        if let Some((text, tone)) = &self.status {
-            let mut block = TextBlock::new(text, 20.0, width - 64)?;
-            let w = (block.width + 44) as f32;
-            let h = (block.height + 24) as f32;
-            let x = (width as f32 - w) / 2.0;
-            let y = 22.0f32;
-            if let Some(pill) = rounded_rect_path(x, y, w, h, (h / 2.0).min(24.0)) {
-                let fill = Color(0.08, 0.11, 0.16, 0.90).paint();
-                pixmap.fill_path(&pill, &fill, FillRule::Winding, Transform::identity(), None);
-                let border = match tone {
-                    Tone::Warning => "orange",
-                    Tone::Error => "red",
-                    Tone::Info => "cyan",
-                };
-                let stroke_paint = Color::parse(border).paint();
-                let stroke = Stroke {
-                    width: 2.5,
-                    ..Default::default()
-                };
-                pixmap.stroke_path(&pill, &stroke_paint, &stroke, Transform::identity(), None);
-            }
-            block.draw(
-                pixmap,
-                (x + 22.0).round() as i32,
-                (y + 12.0).round() as i32,
-                Color(0.96, 0.98, 1.0, 1.0),
-            );
+        if let Some((text, tone)) = self.message()
+            && !self.messages_elsewhere
+        {
+            draw_panel(pixmap, text, tone)?;
         }
         Ok(())
     }
@@ -786,11 +842,16 @@ fn draw_label(
     ensure!(!text.trim().is_empty(), "Empty ink text");
     let (w, h) = (f64::from(canvas_w), f64::from(canvas_h));
     let size = size.min(h / 2.0).min(w / 2.0);
-    let pad = (size * 0.23).round().max(3.0);
-    let mut block = TextBlock::new(text, size, canvas_w - 2 * pad as i32)?;
+    // Lay the text out in output pixels. Scaling a finished picture would blur it.
+    let k = f64::from(transform.sx).max(0.01);
+    let pad = (size * 0.55).max(5.0);
+    let dot = size * 0.34;
+    let left = pad + dot + size * 0.42;
+    let mut block = TextBlock::ui(text, size * k, ((w - left - pad) * k) as i32)?;
+    let pad_y = size * 0.28;
     let (width, height) = (
-        f64::from(block.width) + 2.0 * pad,
-        f64::from(block.height.max(1)),
+        f64::from(block.width) / k + left + pad,
+        f64::from(block.height.max(1)) / k + 2.0 * pad_y,
     );
     // Keep a single label below an adjacent box. Move multiline answers up to fit.
     let room = if block.line_count == 1 {
@@ -798,42 +859,119 @@ fn draw_label(
     } else {
         h
     };
-    let scale = 1.0f64.min(room / height).min(w / width);
-    let x = (px.round() - pad * scale).min(w - width * scale).max(0.0);
-    let y = py.round().min(h - height * scale).max(0.0);
+    let fit = 1.0f64.min(room / height).min(w / width);
+    let x = (px - pad * fit).min(w - width * fit).max(0.0);
+    let y = py.min(h - height * fit).max(0.0);
 
-    let bw = width.ceil().max(1.0) as u32;
-    let bh = height.ceil().max(1.0) as u32;
-    let Some(mut chip) = Pixmap::new(bw, bh) else {
+    let (bw, bh) = ((width * k).ceil(), (height * k).ceil());
+    let Some(mut chip) = Pixmap::new(bw.max(1.0) as u32, bh.max(1.0) as u32) else {
         return Ok(());
     };
-    if let Some(bg) = rounded_rect_path(
-        0.0,
-        0.0,
-        width as f32,
-        height as f32,
-        pad.min(height / 2.0) as f32,
+    let radius = (size * 0.62 * k).min(bh / 2.0);
+    draw_card(&mut chip, (0.0, 0.0), (bw, bh), radius, 1.0);
+    let line = f64::from(block.height) / block.line_count as f64;
+    if let Some(circle) = PathBuilder::from_circle(
+        ((pad + dot / 2.0) * k) as f32,
+        (pad_y * k + line / 2.0) as f32,
+        (dot * k / 2.0) as f32,
     ) {
-        let luma =
-            0.2126 * color.0.powf(2.2) + 0.7152 * color.1.powf(2.2) + 0.0722 * color.2.powf(2.2);
-        let fill = if luma < 0.18 {
-            Color(0.97, 0.98, 1.0, 0.95).paint()
-        } else {
-            Color(0.035, 0.055, 0.085, 0.97).paint()
-        };
-        chip.fill_path(&bg, &fill, FillRule::Winding, Transform::identity(), None);
+        let accent = Color(color.0, color.1, color.2, 1.0).paint();
+        chip.fill_path(
+            &circle,
+            &accent,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
-    block.draw(&mut chip, pad.round() as i32, 0, color);
+    block.draw(
+        &mut chip,
+        (left * k).round() as i32,
+        (pad_y * k).round() as i32,
+        PANEL_TEXT,
+    );
 
+    let (at_x, at_y) = (
+        (x * k).round() as f32,
+        (y * f64::from(transform.sy)).round() as f32,
+    );
+    let placed = Transform::from_translate(at_x, at_y).pre_scale(fit as f32, fit as f32);
     let paint = PixmapPaint {
         opacity: 1.0,
         blend_mode: BlendMode::SourceOver,
         quality: FilterQuality::Bilinear,
     };
-    let placed = transform
-        .pre_translate(x as f32, y as f32)
-        .pre_scale(scale as f32, scale as f32);
     pixmap.draw_pixmap(0, 0, chip.as_ref(), &paint, placed, None);
+    Ok(())
+}
+
+const PANEL_TEXT: Color = Color(0.96, 0.96, 0.97, 1.0);
+
+/// The dark surface shared by labels and the panel, with a hairline edge.
+fn draw_card(pixmap: &mut Pixmap, at: Point, size: Point, radius: f64, unit: f64) {
+    let edge = unit as f32;
+    if let Some(card) = rounded_rect_path(
+        at.0 as f32 + edge / 2.0,
+        at.1 as f32 + edge / 2.0,
+        size.0 as f32 - edge,
+        size.1 as f32 - edge,
+        radius as f32,
+    ) {
+        let fill = Color(0.094, 0.094, 0.11, 0.94).paint();
+        pixmap.fill_path(&card, &fill, FillRule::Winding, Transform::identity(), None);
+        let stroke = Stroke {
+            width: edge,
+            ..Default::default()
+        };
+        let line = Color(1.0, 1.0, 1.0, 0.16).paint();
+        pixmap.stroke_path(&card, &line, &stroke, Transform::identity(), None);
+    }
+}
+
+/// Draws the message panel where the GNOME extension cannot.
+fn draw_panel(pixmap: &mut Pixmap, text: &str, tone: Tone) -> Result<()> {
+    let (width, height) = (f64::from(pixmap.width()), f64::from(pixmap.height()));
+    let unit = (height / 1440.0).max(1.0);
+    let limit = (560.0 * unit).min(width * 0.8);
+    let mut block = TextBlock::ui(text, 17.0 * unit, limit as i32)?;
+    let accent = match tone {
+        Tone::Info => None,
+        Tone::Warning => Some(Color(1.0, 0.70, 0.25, 1.0)),
+        Tone::Error => Some(Color(1.0, 0.36, 0.34, 1.0)),
+    };
+    let (side, above) = (24.0 * unit, 14.0 * unit);
+    let lead = if accent.is_some() { 19.0 * unit } else { 0.0 };
+    let size = (
+        f64::from(block.width) + 2.0 * side + lead,
+        f64::from(block.height) + 2.0 * above,
+    );
+    // Clear of a desktop's top bar.
+    let at = (
+        ((width - size.0) / 2.0).round().max(0.0),
+        (44.0 * unit).round().min(height * 0.1),
+    );
+    draw_card(pixmap, at, size, (size.1 / 2.0).min(28.0 * unit), unit);
+    if let Some(accent) = accent
+        && let Some(circle) = PathBuilder::from_circle(
+            (at.0 + side + 2.0 * unit) as f32,
+            (at.1 + size.1 / 2.0) as f32,
+            (4.0 * unit) as f32,
+        )
+    {
+        pixmap.fill_path(
+            &circle,
+            &accent.paint(),
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    block.draw(
+        pixmap,
+        (at.0 + side + lead).round() as i32,
+        (at.1 + above).round() as i32,
+        PANEL_TEXT,
+    );
     Ok(())
 }
 
@@ -988,6 +1126,24 @@ mod tests {
         assert!(pixels(&ink)?.iter().all(|&p| p == 0));
         // A relative point still continues from the expired stroke.
         ink.apply(&json!({"type":"computer.ink","tool":"pen","points":["+5,+2"]}))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_status_covers_a_reply_until_it_is_gone() -> Result<()> {
+        let mut ink = Ink::new(640, 480);
+        ink.apply(&json!({"type":"annotations.reply","text":"Yellow","expires":1}))?;
+        let drawings = ink.revision;
+        ink.set_status("Safety check…".into(), Tone::Warning, json!(2));
+        assert_eq!(ink.message(), Some(("Safety check…", Tone::Warning)));
+        ink.apply(&json!({"type":"annotations.expire","expires":2}))?;
+        assert_eq!(ink.message(), Some(("Yellow", Tone::Info)));
+        assert!(pixels(&ink)?.iter().any(|&p| p != 0));
+        ink.messages_elsewhere = true;
+        assert!(pixels(&ink)?.iter().all(|&p| p == 0));
+        ink.apply(&json!({"type":"annotations.clear"}))?;
+        assert_eq!(ink.message(), None);
+        assert!(ink.revision > drawings);
         Ok(())
     }
 

@@ -367,7 +367,7 @@ mod tests {
             let mut ink = Ink::new(width, height);
             for step in script(screen) {
                 if let Some((text, tone)) = step.status {
-                    ink.set_status(text.to_owned(), tone);
+                    ink.set_status(text.to_owned(), tone, Value::Null);
                 }
                 for cmd in step.commands {
                     ink.apply(&cmd)?;

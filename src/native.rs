@@ -160,6 +160,9 @@ struct Refused(reqwest::StatusCode);
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 == reqwest::StatusCode::UNAUTHORIZED {
+            return f.write_str("Your ChatGPT sign-in has expired. Run `codex login`, then Start");
+        }
         write!(f, "Skydive offer failed (HTTP {})", self.0)
     }
 }

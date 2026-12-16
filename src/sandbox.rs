@@ -253,7 +253,7 @@ mod tests {
         assert!(
             label
                 .pixels()
-                .filter(|p| p[0] < 100 && p[1] > 150 && p[2] > 150)
+                .filter(|p| p.0.iter().all(|c| *c > 170))
                 .count()
                 > 250
         );

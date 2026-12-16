@@ -25,7 +25,12 @@ use tiny_skia::Pixmap;
 use tokio::{sync::mpsc, time::timeout};
 
 #[cfg(target_os = "linux")]
-use crate::{ink::Ink, options::executable, protocol::Screen, renderer::Request};
+use crate::{
+    ink::{Ink, Tone},
+    options::executable,
+    protocol::Screen,
+    renderer::Request,
+};
 
 pub const EXTENSION_UUID: &str = "freefall-overlay@freefall.local";
 #[cfg(target_os = "linux")]
@@ -39,6 +44,11 @@ const DBUS_IFACE: &str = "org.freefall.Overlay";
 const EXTENSION_METADATA: &str = include_str!("../contrib/gnome-extension/metadata.json");
 #[cfg(any(target_os = "linux", test))]
 const EXTENSION_JS: &str = include_str!("../contrib/gnome-extension/extension.js");
+#[cfg(any(target_os = "linux", test))]
+const OVERLAY_JS: &str = include_str!("../contrib/gnome-extension/overlay.js");
+/// First version with the animated panel. It also reloads without a new login.
+#[cfg(target_os = "linux")]
+const PANEL_VERSION: u32 = 2;
 
 #[cfg(target_os = "linux")]
 pub async fn extension_version() -> Result<u32> {
@@ -75,6 +85,24 @@ pub(crate) fn install_extension_into(extensions_dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(&target).with_context(|| format!("Creating {}", target.display()))?;
     fs::write(target.join("metadata.json"), EXTENSION_METADATA)?;
     fs::write(target.join("extension.js"), EXTENSION_JS)?;
+    // GNOME Shell caches modules by name, so every version needs its own.
+    let digest = OVERLAY_JS
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let name = format!("overlay-{digest:016x}.js");
+    for entry in fs::read_dir(&target)?.flatten() {
+        let old = entry.file_name();
+        if old
+            .to_str()
+            .is_some_and(|n| n.starts_with("overlay-") && n != name)
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    fs::write(target.join(&name), OVERLAY_JS)?;
+    fs::write(target.join("current"), &name)?;
     Ok(target)
 }
 
@@ -84,6 +112,15 @@ pub async fn install_extension() -> Result<()> {
     let target = install_extension_into(&base)?;
     println!("Installed GNOME Shell extension to {}", target.display());
     if executable("gnome-extensions").is_some() {
+        // A running loader picks up the new overlay when it is turned off and on.
+        let reload = extension_version().await.is_ok_and(|v| v >= PANEL_VERSION);
+        if reload {
+            let _ = tokio::process::Command::new("gnome-extensions")
+                .args(["disable", EXTENSION_UUID])
+                .status()
+                .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         let status = tokio::process::Command::new("gnome-extensions")
             .args(["enable", EXTENSION_UUID])
             .status()
@@ -137,6 +174,10 @@ pub struct GnomeOverlay {
     height: u32,
     png_path: PathBuf,
     tmp_path: PathBuf,
+    /// The extension draws messages itself.
+    panel: bool,
+    shown: Option<(String, Tone)>,
+    drawn: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -185,9 +226,20 @@ impl GnomeOverlay {
         } else {
             (screen.width, screen.height)
         };
+        let panel = version >= PANEL_VERSION;
+        if !panel {
+            eprintln!(
+                "[OVERLAY] Run `freefall --install-gnome-extension` and log in again for the animated panel"
+            );
+        }
+        let mut ink = Ink::new(screen.width, screen.height);
+        ink.messages_elsewhere = panel;
         let overlay = Self {
             conn,
-            ink: Ink::new(screen.width, screen.height),
+            ink,
+            panel,
+            shown: None,
+            drawn: 0,
             width: render_w.clamp(1, 8192),
             height: render_h.clamp(1, 8192),
             png_path,
@@ -204,6 +256,46 @@ impl GnomeOverlay {
             .call_method(Some(DBUS_DEST), DBUS_PATH, Some(DBUS_IFACE), "Clear", &())
             .await
             .map_err(|e| anyhow!("GNOME overlay Clear failed: {e}"))?;
+        Ok(())
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        body: &(impl serde::Serialize + ashpd::zbus::zvariant::Type),
+    ) -> Result<()> {
+        self.conn
+            .call_method(Some(DBUS_DEST), DBUS_PATH, Some(DBUS_IFACE), method, body)
+            .await
+            .map_err(|e| anyhow!("GNOME overlay {method} failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Sends what changed: the message to the panel, and drawings as a picture.
+    async fn update(&mut self) -> Result<()> {
+        if !self.panel {
+            return self.redraw().await;
+        }
+        let message = self
+            .ink
+            .message()
+            .map(|(text, tone)| (text.to_owned(), tone));
+        if message != self.shown {
+            let (text, tone) = message
+                .as_ref()
+                .map_or(("", Tone::Info), |(text, tone)| (text.as_str(), *tone));
+            let tone = match tone {
+                Tone::Info => "info",
+                Tone::Warning => "warning",
+                Tone::Error => "error",
+            };
+            self.call("ShowPanel", &(text, tone)).await?;
+            self.shown = message;
+        }
+        if self.ink.revision != self.drawn {
+            self.redraw().await?;
+            self.drawn = self.ink.revision;
+        }
         Ok(())
     }
 
@@ -250,17 +342,25 @@ impl GnomeOverlay {
             match request {
                 Request::Apply(cmd, reply) => {
                     let res = match self.ink.apply(&cmd) {
-                        Ok(()) => self.redraw().await.map(|()| 0),
+                        Ok(()) => self.update().await.map(|()| 0),
                         Err(e) => Err(e),
                     };
                     let _ = reply.send(res);
                 }
-                Request::Status(text, tone, reply) => {
-                    self.ink.set_status(text, tone);
-                    let _ = reply.send(self.redraw().await);
+                Request::Voice(level) => {
+                    if self.panel {
+                        // Only decoration, so a failure must not end the session.
+                        let _ = self.call("Voice", &(level,)).await;
+                    }
+                }
+                Request::Status(text, tone, id, reply) => {
+                    self.ink.set_status(text, tone, id.into());
+                    let _ = reply.send(self.update().await);
                 }
                 Request::Reset(reply) => {
                     self.ink.reset();
+                    self.shown = None;
+                    self.drawn = self.ink.revision;
                     let _ = reply.send(self.clear_remote().await);
                 }
                 Request::Frame(reply) => {
@@ -291,10 +391,14 @@ mod tests {
         assert!(versions.iter().any(|v| v == "48"));
 
         let js = fs::read_to_string(installed.join("extension.js"))?;
-        assert!(js.contains("import Cairo from 'cairo'"));
-        assert!(js.contains("reactive: false"));
-        assert!(js.contains("org.freefall.Overlay"));
-        assert!(js.contains("cr.$dispose()"));
+        assert!(js.contains("export default class"));
+        fs::write(installed.join("overlay-old.js"), "")?;
+        install_extension_into(dir.path())?;
+        let name = fs::read_to_string(installed.join("current"))?;
+        let overlay = fs::read_to_string(installed.join(&name))?;
+        assert!(overlay.contains("export class Overlay"));
+        assert!(overlay.contains("reactive: false"));
+        assert!(!installed.join("overlay-old.js").exists());
         Ok(())
     }
 

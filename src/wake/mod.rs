@@ -24,7 +24,7 @@ use crate::{
     session::{ConnectionState, ControlCommand, SessionEvent},
 };
 
-pub use audio::{Chime, play_chime};
+pub use audio::{Chime, VoiceCues, play_chime};
 pub use kws::{Detection, KeywordSpotter, WakeKind, WakePhase};
 
 const TRIGGER_COOLDOWN: Duration = Duration::from_millis(1_500);

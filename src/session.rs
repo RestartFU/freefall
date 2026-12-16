@@ -22,6 +22,7 @@ use crate::{
     protocol::{self, Screen, Trace},
     readback::Readback,
     renderer::Renderer,
+    wake::{VoiceCues, play_chime},
 };
 
 /// Shown while the service checks an action. It means nothing once the session is over.
@@ -224,6 +225,8 @@ impl Session<'_> {
         renderer: Option<Renderer>,
     ) -> Result<()> {
         let mut refused = None;
+        let sounds = self.opts.mode.is_desktop() && self.opts.wake_config().chimes;
+        let mut cues = VoiceCues::default();
         while let Some(packet) = input.recv().await {
             match packet["kind"].as_str().unwrap_or_default() {
                 "stats" => stats(self.trace, &packet),
@@ -235,7 +238,11 @@ impl Session<'_> {
                 "fatal" => bail!("{}", packet["message"].as_str().unwrap_or("Media error")),
                 "voice" => {
                     if let Some(renderer) = &renderer {
-                        renderer.voice(packet["level"].as_f64().unwrap_or(-1.0));
+                        let level = packet["level"].as_f64().unwrap_or(-1.0);
+                        renderer.voice(level);
+                        if sounds && let Some(chime) = cues.update(level, Instant::now()) {
+                            play_chime(chime);
+                        }
                     }
                 }
                 "lost" => return Err(ConnectionLost.into()),

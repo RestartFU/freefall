@@ -199,7 +199,7 @@ pub struct Options {
     /// Directory containing the offline Zipformer KWS ONNX model files.
     #[arg(long, value_name = "DIR")]
     pub wake_model_dir: Option<PathBuf>,
-    /// Disable local audio chimes when wake-word triggers start, connect, or stop a session.
+    /// Disable the local sounds for the wake word and for the start and end of speech.
     #[arg(long)]
     pub no_wake_chimes: bool,
     #[arg(skip)]

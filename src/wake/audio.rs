@@ -1,5 +1,8 @@
 //! Cross-platform 16 kHz mono microphone stream and local earcon chimes for wake-word mode.
-use std::f32::consts::PI;
+use std::{
+    f32::consts::PI,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
@@ -17,6 +20,64 @@ pub enum Chime {
     Ready,
     /// Short falling two-tone cue when the stop phrase ends the session.
     Stop,
+    /// Soft rising blip when the user starts speaking.
+    VoiceStart,
+    /// Its falling, quieter counterpart when they stop.
+    VoiceEnd,
+}
+
+/// Decides when speech deserves a sound.
+#[derive(Default)]
+pub struct VoiceCues {
+    /// When the current speech began, and whether that was audible.
+    speaking: Option<(Instant, bool)>,
+    ended: Option<Instant>,
+}
+
+impl VoiceCues {
+    /// Speakers can feed the closing sound back into the microphone. Speech that starts
+    /// this soon after it stays silent, or the sounds would answer each other forever.
+    const ECHO: Duration = Duration::from_millis(500);
+    /// An echo is over by then, even with the pause that marks the end of speech.
+    const REAL_SPEECH: Duration = Duration::from_millis(1100);
+
+    /// Takes a voice level as reported by the media worker, negative at the end of speech.
+    pub fn update(&mut self, level: f64, now: Instant) -> Option<Chime> {
+        if level >= 0.0 {
+            if self.speaking.is_some() {
+                return None;
+            }
+            let audible = self
+                .ended
+                .is_none_or(|ended| now.duration_since(ended) >= Self::ECHO);
+            self.speaking = Some((now, audible));
+            return audible.then_some(Chime::VoiceStart);
+        }
+        let (began, audible) = self.speaking.take()?;
+        if !audible && now.duration_since(began) < Self::REAL_SPEECH {
+            return None;
+        }
+        self.ended = Some(now);
+        Some(Chime::VoiceEnd)
+    }
+}
+
+/// A short glide that fades like a tapped glass, with a faint octave above for shine.
+fn synthesize_blip(from: f32, to: f32, volume: f32, rate: u32) -> Vec<i16> {
+    const LENGTH: f32 = 0.17;
+    let mut phase = 0.0f32;
+    (0..(rate as f32 * LENGTH) as usize)
+        .map(|i| {
+            let t = i as f32 / rate as f32;
+            let glide = 1.0 - (-t / 0.022).exp();
+            phase += 2.0 * PI * (from + (to - from) * glide) / rate as f32;
+            let attack = (t / 0.006).min(1.0);
+            let release = ((LENGTH - t) / 0.03).min(1.0);
+            let tone = phase.sin() + 0.18 * (2.0 * phase).sin() * (-t / 0.03).exp();
+            let sample = tone * attack * release * (-t / 0.05).exp() * volume;
+            (sample * f32::from(i16::MAX)) as i16
+        })
+        .collect()
 }
 
 fn synthesize_chime(chime: Chime, rate: u32) -> Vec<i16> {
@@ -24,6 +85,8 @@ fn synthesize_chime(chime: Chime, rate: u32) -> Vec<i16> {
         Chime::Wake => &[(587.33, 85), (880.0, 115)], // D5 -> A5
         Chime::Ready => &[(1046.5, 90)],              // C6
         Chime::Stop => &[(659.25, 85), (440.0, 130)], // E5 -> A4
+        Chime::VoiceStart => return synthesize_blip(659.25, 987.77, 0.16, rate), // E5 -> B5
+        Chime::VoiceEnd => return synthesize_blip(880.0, 587.33, 0.12, rate), // A5 -> D5
     };
     let mut out = Vec::new();
     let amplitude = 0.16f32;
@@ -63,7 +126,7 @@ async fn play_chime_inner(chime: Chime) -> Result<()> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
 
-    let rate = 24_000u32;
+    let rate = 48_000u32;
     let samples = synthesize_chime(chime, rate);
     let mut bytes = Vec::with_capacity(samples.len() * 2);
     for s in samples {
@@ -456,8 +519,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn speech_gets_one_sound_at_each_end_without_echo_loops() {
+        let start = Instant::now();
+        let mut cues = VoiceCues::default();
+        let mut at = |ms, level| cues.update(level, start + Duration::from_millis(ms));
+        assert_eq!(at(0, -1.0), None);
+        assert_eq!(at(100, 0.4), Some(Chime::VoiceStart));
+        assert_eq!(at(140, 0.6), None);
+        assert_eq!(at(2000, -1.0), Some(Chime::VoiceEnd));
+        // The closing sound itself, heard through speakers.
+        assert_eq!(at(2200, 0.2), None);
+        assert_eq!(at(2900, -1.0), None);
+        // The user goes on talking right after a pause.
+        assert_eq!(at(5000, 0.5), Some(Chime::VoiceStart));
+        assert_eq!(at(6000, -1.0), Some(Chime::VoiceEnd));
+        assert_eq!(at(6300, 0.5), None);
+        assert_eq!(at(9000, -1.0), Some(Chime::VoiceEnd));
+    }
+
+    #[test]
     fn chimes_synthesize_nonempty_bounded_pcm() {
-        for chime in [Chime::Wake, Chime::Ready, Chime::Stop] {
+        for chime in [
+            Chime::Wake,
+            Chime::Ready,
+            Chime::Stop,
+            Chime::VoiceStart,
+            Chime::VoiceEnd,
+        ] {
             let samples = synthesize_chime(chime, 24_000);
             assert!(samples.len() > 1500);
             assert!(samples.iter().any(|&s| s.abs() > 1000));

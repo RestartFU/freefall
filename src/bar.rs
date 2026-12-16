@@ -24,8 +24,8 @@ use crate::{
     brand, demo,
     discord::{self, Gate, Monitor},
     ink::Tone,
-    memory,
-    options::{BarTheme, Mode, Options},
+    memory, opencode,
+    options::{BarTheme, Engine, Mode, Options},
     protocol::{Screen, Trace},
     renderer::Renderer,
     session::{ConnectionState, ControlCommand, SessionEvent},
@@ -104,6 +104,7 @@ pub struct LogEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BarAction {
     Connect {
+        engine: Engine,
         prompt: Option<String>,
         mic: bool,
         overlay: bool,
@@ -113,6 +114,7 @@ pub enum BarAction {
     Disconnect,
     EmergencyStop,
     SetWakeWord(bool),
+    SetEngine(Engine),
     /// Listen only while muted on Discord.
     SetDiscord(bool),
     UpdatePrefs {
@@ -138,6 +140,8 @@ enum BarEvent {
 #[derive(Debug)]
 pub struct BarState {
     pub base_opts: Options,
+    /// Who runs the next session, or the current one.
+    pub engine: Engine,
     pub connection: ConnectionState,
     pub prompt_draft: String,
     pub mic: bool,
@@ -169,6 +173,7 @@ impl BarState {
             String::new()
         };
         Self {
+            engine: opts.engine.unwrap_or_default(),
             base_opts: opts,
             connection: ConnectionState::Disconnected,
             prompt_draft,
@@ -212,9 +217,45 @@ impl BarState {
         BarAction::SetDiscord(enabled)
     }
 
+    /// Only Skydive understands speech.
+    pub fn hears(&self) -> bool {
+        self.engine == Engine::Codex
+    }
+
+    pub fn set_engine(&mut self, engine: Engine) -> Option<BarAction> {
+        if self.is_active() || self.engine == engine {
+            return None;
+        }
+        self.engine = engine;
+        self.status_line = match engine {
+            Engine::Codex => "Codex: talk or type. Uses your Codex plan",
+            Engine::Opencode => "OpenCode with DeepSeek: type your requests. It does not hear you",
+        }
+        .into();
+        self.status_tone = Tone::Info;
+        Some(BarAction::SetEngine(engine))
+    }
+
+    fn connecting_text(&self) -> &'static str {
+        match self.engine {
+            Engine::Codex => "Connecting to Skydive…",
+            Engine::Opencode => "Starting OpenCode…",
+        }
+    }
+
+    fn connected_text(&self) -> &'static str {
+        match self.engine {
+            Engine::Codex => "Connected to Skydive",
+            Engine::Opencode => "OpenCode is ready",
+        }
+    }
+
     /// Why Skydive cannot hear the user right now, if Discord is the reason.
     pub fn mic_paused(&self) -> Option<&'static str> {
         use discord::Status;
+        if !self.hears() {
+            return None;
+        }
         if !self.mic && !(self.wake_word && self.is_active()) {
             return None;
         }
@@ -236,14 +277,14 @@ impl BarState {
 
     /// Text worth its own message area, beyond the plain connection state.
     pub fn headline(&self) -> Option<(&str, Tone)> {
-        const ROUTINE: [&str; 5] = [
+        let routine = [
             "",
-            "Connecting to Skydive…",
-            "Connected to Skydive",
+            self.connecting_text(),
+            self.connected_text(),
             "Disconnected",
             "Overlay cleared",
         ];
-        (!ROUTINE.contains(&self.status_line.as_str()))
+        (!routine.contains(&self.status_line.as_str()))
             .then_some((self.status_line.as_str(), self.status_tone))
     }
 
@@ -303,11 +344,12 @@ impl BarState {
             Some(draft)
         };
         self.connection = ConnectionState::Connecting;
-        self.status_line = "Connecting to Skydive…".into();
+        self.status_line = self.connecting_text().into();
         self.status_tone = Tone::Info;
         Some(BarAction::Connect {
+            engine: self.engine,
             prompt,
-            mic: self.mic,
+            mic: self.mic && self.hears(),
             overlay: self.overlay,
             hyprland_bindings: self.hyprland_bindings,
         })
@@ -343,11 +385,11 @@ impl BarState {
                 self.connection = state;
                 match state {
                     ConnectionState::Connecting => {
-                        self.status_line = "Connecting to Skydive…".into();
+                        self.status_line = self.connecting_text().into();
                         self.status_tone = Tone::Info;
                     }
                     ConnectionState::Connected => {
-                        self.status_line = "Connected to Skydive".into();
+                        self.status_line = self.connected_text().into();
                         self.status_tone = Tone::Info;
                     }
                     ConnectionState::Demo => {
@@ -355,8 +397,9 @@ impl BarState {
                         self.status_tone = Tone::Info;
                     }
                     ConnectionState::Disconnected => {
-                        if self.status_line == "Connecting to Skydive…"
-                            || self.status_line == "Connected to Skydive"
+                        if self.status_line == self.connecting_text()
+                            || self.status_line == self.connected_text()
+                            || self.status_line == opencode::WORKING
                             || self.status_line == crate::session::SAFETY_CHECK
                         {
                             self.status_line = if self.wake_word && self.wake_ready {
@@ -373,7 +416,7 @@ impl BarState {
                 self.status_tone = tone;
                 if text.trim().is_empty() {
                     if self.connection == ConnectionState::Connected {
-                        self.status_line = "Connected to Skydive".into();
+                        self.status_line = self.connected_text().into();
                     }
                 } else {
                     self.status_line = text.clone();
@@ -506,6 +549,7 @@ async fn stop_active(active: &mut Option<ActiveSession>) {
 fn start_session(
     base_opts: &Options,
     trace: &Trace,
+    engine: Engine,
     prompt: Option<String>,
     mic: bool,
     overlay: bool,
@@ -515,6 +559,7 @@ fn start_session(
     state_notify: &mpsc::UnboundedSender<ConnectionState>,
 ) -> Option<ActiveSession> {
     let mut session_opts = base_opts.clone();
+    session_opts.engine = Some(engine);
     session_opts.mic = mic;
     session_opts.no_overlay = !overlay;
     session_opts.set_share_hyprland_bindings(hyprland_bindings);
@@ -586,16 +631,32 @@ fn start_session(
                 return;
             }
         };
-        if let Err(e) = crate::native::run_controlled(
-            &session_opts,
-            backend,
-            trace_clone,
-            ctrl_rx,
-            inner_tx,
-            cancel_child,
-        )
-        .await
-        {
+        let opts = &session_opts;
+        let ended = match engine {
+            Engine::Codex => {
+                crate::native::run_controlled(
+                    opts,
+                    backend,
+                    trace_clone,
+                    ctrl_rx,
+                    inner_tx,
+                    cancel_child,
+                )
+                .await
+            }
+            Engine::Opencode => {
+                opencode::run_controlled(
+                    opts,
+                    backend,
+                    trace_clone,
+                    ctrl_rx,
+                    inner_tx,
+                    cancel_child,
+                )
+                .await
+            }
+        };
+        if let Err(e) = ended {
             eprintln!("[BAR] Session ended with error: {e:#}");
         }
     });
@@ -649,6 +710,7 @@ fn spawn_driver(
         let (state_tx, mut state_rx) = mpsc::unbounded_channel::<ConnectionState>();
         let mut pref_overlay = !base_opts.no_overlay && base_opts.mode != Mode::Android;
         let mut pref_hyprland_bindings = base_opts.share_hyprland_bindings();
+        let mut pref_engine = base_opts.engine.unwrap_or_default();
 
         if base_opts.wake_word_enabled() {
             wake = Some(WakeHandle::start(
@@ -724,6 +786,17 @@ fn spawn_driver(
                         WakeEvent::Triggered(det) => match det.kind {
                             // Said to people on Discord, not to Freefall.
                             WakeKind::Start if !*gate.borrow() => {}
+                            WakeKind::Start if pref_engine != Engine::Codex => {
+                                let text = "OpenCode does not hear you. Choose Codex to talk";
+                                emit_session(
+                                    &events,
+                                    &repaint,
+                                    SessionEvent::Status {
+                                        text: text.into(),
+                                        tone: Tone::Warning,
+                                    },
+                                );
+                            }
                             WakeKind::Start if active.is_none() => {
                                 drop_preview(&mut preview).await;
                                 if wake_cfg.chimes {
@@ -743,6 +816,7 @@ fn spawn_driver(
                                 active = start_session(
                                     &base_opts,
                                     &trace,
+                                    Engine::Codex,
                                     None,
                                     true,
                                     pref_overlay,
@@ -793,6 +867,7 @@ fn spawn_driver(
                     };
                     match action {
                         BarAction::Connect {
+                            engine,
                             prompt,
                             mic,
                             overlay,
@@ -808,6 +883,7 @@ fn spawn_driver(
                             active = start_session(
                                 &base_opts,
                                 &trace,
+                                engine,
                                 prompt,
                                 mic,
                                 overlay,
@@ -869,6 +945,16 @@ fn spawn_driver(
                                     &events,
                                     &repaint,
                                     SessionEvent::Log("Wake-word listener stopped".into()),
+                                );
+                            }
+                        }
+                        BarAction::SetEngine(engine) => {
+                            pref_engine = engine;
+                            if let Err(e) = opencode::save_engine(engine) {
+                                emit_session(
+                                    &events,
+                                    &repaint,
+                                    SessionEvent::Log(format!("Settings error: {e:#}")),
                                 );
                             }
                         }
@@ -1193,6 +1279,27 @@ impl BarApp {
                     self.dispatch(action);
                 }
 
+                // A running session keeps its engine, and the text field gets the room.
+                if !self.state.is_active() && self.state.base_opts.mode != Mode::Android {
+                    let choices = [
+                        (
+                            Engine::Codex,
+                            "Codex",
+                            "Skydive with your Codex plan. Voice and text",
+                        ),
+                        (
+                            Engine::Opencode,
+                            "OpenCode",
+                            "DeepSeek through the OpenCode CLI. Text only",
+                        ),
+                    ];
+                    if let Some(engine) = segments(ui, &p, self.state.engine, &choices)
+                        && let Some(action) = self.state.set_engine(engine)
+                    {
+                        self.dispatch(action);
+                    }
+                }
+
                 let mut submit = false;
                 if state == ConnectionState::Connected && has_draft {
                     submit =
@@ -1202,6 +1309,8 @@ impl BarApp {
                 let input = ui.add_sized(
                     Vec2::new(ui.available_width(), CONTROL),
                     TextEdit::singleline(&mut self.state.prompt_draft)
+                        // Keeps the focus when the buttons beside it come and go.
+                        .id(egui::Id::unique("prompt"))
                         .font(FontId::proportional(17.0))
                         .text_color(p.text)
                         .frame(Frame::NONE)
@@ -1427,27 +1536,38 @@ impl BarApp {
 
                 let mut wake = self.state.wake_word;
                 let waiting = self.state.wake_word && !self.state.wake_ready;
-                let chip = toggle_chip(ui, &p, &mut wake, Icon::Wave, "Wake word", true, waiting)
-                    .on_hover_text(format!(
-                        "Listen on this computer for “{}” to start and “{}” to stop",
-                        wake_cfg.primary_start_phrase(),
-                        wake_cfg.primary_stop_phrase()
-                    ));
+                let chip = toggle_chip(
+                    ui,
+                    &p,
+                    &mut wake,
+                    Icon::Wave,
+                    "Wake word",
+                    self.state.hears(),
+                    waiting,
+                )
+                .on_hover_text(format!(
+                    "Listen on this computer for “{}” to start and “{}” to stop",
+                    wake_cfg.primary_start_phrase(),
+                    wake_cfg.primary_stop_phrase()
+                ));
                 if chip.clicked() {
                     let action = self.state.toggle_wake_word(wake);
                     self.dispatch(action);
                 }
 
+                let hears = self.state.hears();
                 toggle_chip(
                     ui,
                     &p,
                     &mut self.state.mic,
                     Icon::Mic,
                     "Mic",
-                    !running,
+                    !running && hears,
                     false,
                 )
-                .on_hover_text(if running {
+                .on_hover_text(if !hears {
+                    "OpenCode takes typed requests only"
+                } else if running {
                     "Stop the session to change the microphone"
                 } else {
                     "Talk to Freefall during the next session"
@@ -1464,12 +1584,20 @@ impl BarApp {
         let p = self.palette;
         let mut on = self.state.discord.is_some();
         let waiting = on && self.state.discord != Some(discord::Status::Muted);
-        let chip = toggle_chip(ui, &p, &mut on, Icon::Headset, "Discord", true, waiting)
-            .on_hover_text(
-                self.state
-                    .mic_paused()
-                    .unwrap_or("Listen only while you are muted on Discord"),
-            );
+        let chip = toggle_chip(
+            ui,
+            &p,
+            &mut on,
+            Icon::Headset,
+            "Discord",
+            self.state.hears(),
+            waiting,
+        )
+        .on_hover_text(
+            self.state
+                .mic_paused()
+                .unwrap_or("Listen only while you are muted on Discord"),
+        );
         if !chip.clicked() {
             return;
         }
@@ -2036,6 +2164,62 @@ fn toggle_chip(
     response
 }
 
+/// Two or more exclusive choices in one control. Returns the one just clicked.
+fn segments<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    current: T,
+    choices: &[(T, &str, &str)],
+) -> Option<T> {
+    const PAD: f32 = 3.0;
+    let galleys: Vec<_> = choices
+        .iter()
+        .map(|(_, label, _)| {
+            ui.painter().layout_no_wrap(
+                (*label).to_owned(),
+                FontId::proportional(12.5),
+                Color32::PLACEHOLDER,
+            )
+        })
+        .collect();
+    let width = |galley: &Arc<egui::Galley>| galley.size().x + 18.0;
+    let total: f32 = galleys.iter().map(width).sum();
+    // A fixed size leaves the rest of the row to the text field.
+    let size = Vec2::new(total + 2.0 * PAD, ICON_BUTTON + PAD);
+    let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_filled(outer, CornerRadius::same(10), p.surface);
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(outer.shrink(PAD))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = 0.0;
+    let mut clicked = None;
+    for ((value, label, hint), galley) in choices.iter().zip(galleys) {
+        let selected = *value == current;
+        let size = Vec2::new(width(&galley), outer.height() - 2.0 * PAD);
+        let response = clickable(&mut row, size, true, label);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, *label)
+        });
+        let hover = hover_amount(&row, &response, true);
+        let (fill, color) = if selected {
+            (p.accent_bg, p.accent)
+        } else {
+            (mix(p.surface, p.border, hover), p.muted)
+        };
+        let rect = response.rect;
+        row.painter().rect_filled(rect, CornerRadius::same(7), fill);
+        row.painter()
+            .galley(rect.center() - galley.size() / 2.0, galley, color);
+        if response.on_hover_text(*hint).clicked() {
+            clicked = Some(*value);
+        }
+    }
+    clicked
+}
+
 fn text_button(ui: &mut egui::Ui, p: &Palette, label: &str, enabled: bool) -> egui::Response {
     let (fill, color) = if enabled {
         (p.primary, p.on_primary)
@@ -2219,7 +2403,10 @@ fn load_mark() -> Result<egui::ColorImage> {
     ))
 }
 
-pub fn run(opts: Options, runtime: Handle) -> Result<()> {
+pub fn run(mut opts: Options, runtime: Handle) -> Result<()> {
+    if opts.engine.is_none() && opts.mode != Mode::Android {
+        opts.engine = Some(opencode::saved_engine());
+    }
     let icon = eframe::icon_data::from_png_bytes(brand::ICON)?;
     let mark = load_mark()?;
     let trace = Trace::open(opts.trace.as_deref())?;
@@ -2348,6 +2535,7 @@ mod tests {
         assert_eq!(
             state.submit_prompt(),
             Some(BarAction::Connect {
+                engine: Engine::Codex,
                 prompt: Some("Point at the green button".into()),
                 mic: false,
                 overlay: true,
@@ -2386,6 +2574,36 @@ mod tests {
         assert_eq!(state.session_action(), Some(BarAction::Disconnect));
         assert_eq!(state.connection, ConnectionState::Disconnected);
         assert_eq!(state.logs.back().unwrap().kind, LogKind::Status);
+    }
+
+    #[test]
+    fn opencode_takes_no_voice_and_is_fixed_during_a_session() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar", "--mic"]));
+        state.discord = Some(discord::Status::Unmuted);
+        assert!(state.mic_paused().is_some());
+        assert_eq!(state.set_engine(Engine::Codex), None);
+        assert_eq!(
+            state.set_engine(Engine::Opencode),
+            Some(BarAction::SetEngine(Engine::Opencode))
+        );
+        assert!(state.mic_paused().is_none());
+        assert!(matches!(
+            state.session_action(),
+            Some(BarAction::Connect {
+                engine: Engine::Opencode,
+                mic: false,
+                ..
+            })
+        ));
+        assert!(state.headline().is_none());
+        assert_eq!(state.set_engine(Engine::Codex), None);
+        // The microphone choice comes back with Codex.
+        state.session_action();
+        state.set_engine(Engine::Codex);
+        assert!(matches!(
+            state.session_action(),
+            Some(BarAction::Connect { mic: true, .. })
+        ));
     }
 
     #[test]

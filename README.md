@@ -76,6 +76,17 @@ freefall.exe --mode windows --bar
 - Pressing `Esc` twice while the bar is focused immediately stops the session, releases any held input, and clears the overlay.
 - Uses a dark theme by default; pass `--bar-theme light` for light mode.
 
+#### Codex or OpenCode
+
+The bar's **Codex | OpenCode** switch chooses who runs your requests. The choice is saved in `$XDG_CONFIG_HOME/freefall/engine.json` and is fixed while a session is live.
+
+- **Codex** uses Skydive with your Codex plan. It takes voice and text.
+- **OpenCode** uses DeepSeek V4.1 Flash through the [`opencode`](https://opencode.ai) CLI (version 2). It takes typed text only. Freefall uses the OpenCode Go model if you are signed in (`opencode auth login`), and otherwise the free one, which has a low usage limit. `--opencode-model provider/model` selects another model, which must accept images and tools.
+
+OpenCode mode sends screenshots to the model's provider. It has no server-side safety checks like Skydive's. The model is told to ask before it buys, sends or deletes something, but nothing enforces that, so watch it and press **Stop** if needed. Its file, shell and web tools are disabled, and the OpenCode session is deleted when you stop.
+
+For one request without the bar, use `freefall --mode linux --engine opencode --timeout 300 --prompt "Open the calculator"`.
+
 ### 3. Run from the terminal with voice and text (`--mic --interactive`)
 
 ```sh

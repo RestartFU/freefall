@@ -12,6 +12,7 @@ pub mod gnome_overlay;
 mod ink;
 mod memory;
 pub mod native;
+pub mod opencode;
 pub mod options;
 mod overlay;
 mod process;

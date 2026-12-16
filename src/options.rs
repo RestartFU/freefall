@@ -134,6 +134,17 @@ pub enum BarTheme {
     Dark,
 }
 
+/// What understands the user's requests and decides what to do on the desktop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// Skydive, with a Codex sign-in. Takes voice and text.
+    #[default]
+    Codex,
+    /// DeepSeek through the `opencode` CLI. Takes text.
+    Opencode,
+}
+
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "freefall",
@@ -159,6 +170,12 @@ pub struct Options {
     /// Color scheme for --bar.
     #[arg(long, value_enum, default_value = "dark", requires = "bar")]
     pub bar_theme: BarTheme,
+    /// Who runs requests. Defaults to the last choice in the bar, and to Codex elsewhere.
+    #[arg(long, value_enum)]
+    pub engine: Option<Engine>,
+    /// OpenCode model as provider/model. Defaults to DeepSeek, on OpenCode Go if signed in.
+    #[arg(long, value_name = "MODEL")]
+    pub opencode_model: Option<String>,
     /// WebRTC peer. Defaults to Rust or Chrome with --ui.
     #[arg(long, value_enum)]
     transport: Option<Transport>,
@@ -420,6 +437,20 @@ impl Options {
             !self.bar || self.transport() == Transport::Rust,
             "--bar requires --transport rust"
         );
+        if self.engine == Some(Engine::Opencode) {
+            ensure!(
+                self.mode != Mode::Android,
+                "--engine opencode does not support Android"
+            );
+            ensure!(
+                self.bar
+                    || (!self.prompt().trim().is_empty()
+                        && !self.ui
+                        && !self.interactive
+                        && !self.wake_word),
+                "--engine opencode requires --bar or --prompt"
+            );
+        }
         self.wake_config().validate()?;
         if self.wake_word {
             ensure!(

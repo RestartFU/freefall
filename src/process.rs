@@ -1,5 +1,11 @@
 //! Bounded subprocesses. Dropping an in-flight action terminates its helper.
-use std::{env, ffi::OsStr, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    env,
+    ffi::OsStr,
+    path::PathBuf,
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use tokio::{
@@ -78,6 +84,96 @@ pub async fn output(cmd: &mut Command, limit: Duration) -> Result<Vec<u8>> {
 pub async fn run(program: &str, args: &[&str]) -> Result<String> {
     let bytes = output(command(program).args(args), Duration::from_secs(3)).await?;
     Ok(String::from_utf8(bytes)?.trim().to_owned())
+}
+
+/// A child that leads its own process group. Dropping it ends the whole group, including
+/// helpers that still own its output.
+pub struct Group {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<usize>,
+}
+
+impl Group {
+    pub fn new(child: Child) -> Self {
+        #[cfg(windows)]
+        let job = child.id().and_then(attach_kill_on_close_job);
+        Self {
+            child,
+            #[cfg(windows)]
+            job,
+        }
+    }
+
+    pub async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.child.wait().await
+    }
+}
+
+#[cfg(windows)]
+fn attach_kill_on_close_job(pid: u32) -> Option<usize> {
+    use std::mem::size_of;
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::{
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+            Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
+        },
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if process.is_null() {
+            CloseHandle(job);
+            return None;
+        }
+        let assigned = AssignProcessToJobObject(job, process);
+        CloseHandle(process);
+        if assigned == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(job as usize)
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self
+            .child
+            .id()
+            .and_then(|id| rustix::process::Pid::from_raw(id as i32))
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(job as _);
+            }
+        }
+        let _ = self.child.start_kill();
+    }
 }
 
 pub struct Worker {

@@ -44,6 +44,36 @@ pub enum ControlCommand {
     Disconnect,
 }
 
+/// The bar's drawing buttons, which work the same with every engine.
+pub(crate) async fn overlay_command(
+    command: &ControlCommand,
+    renderer: Option<&Renderer>,
+    screen: Screen,
+    notify: impl Fn(SessionEvent),
+) {
+    match command {
+        ControlCommand::ClearOverlay => {
+            if let Some(renderer) = renderer {
+                let _ = renderer.apply(&json!({"type":"annotations.clear"})).await;
+                let _ = renderer.status("", Tone::Info).await;
+            }
+            notify(SessionEvent::Cleared);
+        }
+        ControlCommand::TestOverlay => {
+            let Some(renderer) = renderer else {
+                return notify(SessionEvent::Log("Overlay unavailable".into()));
+            };
+            for cmd in demo::sample_overlay_commands(screen) {
+                if let Err(e) = renderer.apply(&cmd).await {
+                    notify(SessionEvent::Log(format!("Test overlay failed: {e:#}")));
+                    break;
+                }
+            }
+        }
+        ControlCommand::SubmitText(_) | ControlCommand::Disconnect => {}
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
     State(ConnectionState),
@@ -532,26 +562,11 @@ impl Session<'_> {
         while let Some(command) = commands.recv().await {
             match command {
                 ControlCommand::Disconnect => break,
-                ControlCommand::ClearOverlay => {
-                    if let Some(renderer) = &renderer {
-                        let _ = renderer.apply(&json!({"type":"annotations.clear"})).await;
-                        let _ = renderer.status("", Tone::Info).await;
-                    }
-                    self.notify(SessionEvent::Cleared);
-                }
-                ControlCommand::TestOverlay => {
-                    if let Some(renderer) = &renderer {
-                        for cmd in demo::sample_overlay_commands(screen) {
-                            if let Err(e) = renderer.apply(&cmd).await {
-                                self.notify(SessionEvent::Log(format!(
-                                    "Test overlay failed: {e:#}"
-                                )));
-                                break;
-                            }
-                        }
-                    } else {
-                        self.notify(SessionEvent::Log("Overlay unavailable".into()));
-                    }
+                ControlCommand::ClearOverlay | ControlCommand::TestOverlay => {
+                    overlay_command(&command, renderer.as_ref(), screen, |event| {
+                        self.notify(event)
+                    })
+                    .await;
                 }
                 ControlCommand::SubmitText(text) => {
                     let trimmed = text.trim();

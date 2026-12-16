@@ -39,7 +39,7 @@ impl VoiceCues {
     /// this soon after it stays silent, or the sounds would answer each other forever.
     const ECHO: Duration = Duration::from_millis(500);
     /// An echo is over by then, even with the pause that marks the end of speech.
-    const REAL_SPEECH: Duration = Duration::from_millis(1100);
+    const REAL_SPEECH: Duration = Duration::from_millis(2200);
 
     /// Takes a voice level as reported by the media worker, negative at the end of speech.
     pub fn update(&mut self, level: f64, now: Instant) -> Option<Chime> {
@@ -529,7 +529,7 @@ mod tests {
         assert_eq!(at(2000, -1.0), Some(Chime::VoiceEnd));
         // The closing sound itself, heard through speakers.
         assert_eq!(at(2200, 0.2), None);
-        assert_eq!(at(2900, -1.0), None);
+        assert_eq!(at(3900, -1.0), None);
         // The user goes on talking right after a pause.
         assert_eq!(at(5000, 0.5), Some(Chime::VoiceStart));
         assert_eq!(at(6000, -1.0), Some(Chime::VoiceEnd));

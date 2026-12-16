@@ -82,8 +82,8 @@ struct Voice {
 
 impl Voice {
     const START: u32 = 3;
-    /// Half a second, so pauses between words do not count as the end.
-    const STOP: u32 = 25;
+    /// A second and a half, so pausing to think does not count as the end.
+    const STOP: u32 = 75;
 
     fn new() -> Self {
         Self {
@@ -811,11 +811,12 @@ mod tests {
         };
         assert!(run(40.0, 100).is_empty(), "room noise");
         assert!(run(8000.0, 2).is_empty(), "a click");
-        run(0.0, 30);
+        run(0.0, 80);
         let speech = run(8000.0, 20);
         assert!(speech.len() > 15 && speech.iter().all(|l| *l > 0.8));
-        assert!(run(0.0, 20).iter().all(|l| *l >= 0.0), "a short pause");
-        assert_eq!(run(0.0, 20).last(), Some(&-1.0));
+        assert!(run(0.0, 70).iter().all(|l| *l >= 0.0), "a short pause");
+        assert!(run(8000.0, 20).iter().all(|l| *l > 0.8), "the same speech");
+        assert_eq!(run(0.0, 80).last(), Some(&-1.0));
         assert!(run(0.0, 50).is_empty());
     }
 
